@@ -99,8 +99,6 @@ button.row:active{background:var(--raised)}
 .bar{height:5px;border-radius:3px;background:var(--ink);margin-top:7px;overflow:hidden}
 .bar i{display:block;height:100%;border-radius:3px;background:currentColor}
 
-.totals{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-.totals strong{font-size:26px!important}
 .summary{padding:6px 0 4px}
 .summary strong{display:block;font-size:38px;line-height:1.15;font-weight:600;letter-spacing:-.02em}
 .empty{padding:22px 16px;text-align:center;color:var(--muted);font-size:15px}
@@ -477,9 +475,7 @@ async function saveNewPocket() {
 // ---- Pockets, House and Report tabs ----
 function renderPockets() {
   const all = Object.values(pockets);
-  const limited = all.filter(p=>p.budget !== null), left = sum(limited,p=>p.budget-p.spent);
-  $('pockets-summary').innerHTML = `<div class="totals"><div><span class="muted">Spent this month</span><strong>${pkr(sum(all,p=>p.spent))}</strong></div>
-    <div><span class="muted">Left in limits</span><strong class="${left<0?'bad':'good'}">${pkr(left)}</strong></div></div>`;
+  $('pockets-summary').innerHTML = `<span class="muted">Spent this month</span><strong>${pkr(sum(all,p=>p.spent))}</strong>`;
   $('pockets-list').innerHTML = Object.keys(pockets).map(payCard).join('') + addCard(false);
 }
 
