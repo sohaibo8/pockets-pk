@@ -257,3 +257,69 @@ def test_a_pasted_password_with_symbols_still_connects():
     assert storage.safe_url("") == ""
     already = "postgresql://u:a%40b@h:1/d"
     assert storage.safe_url(already) == already
+
+
+def saved(app):
+    return app.get("/all").json()["transactions"]
+
+
+def test_fix_a_payment_saved_in_the_wrong_pocket(app):
+    app.post("/pockets/add", json={"name": "Fuel", "house": True})
+    buy(app, "300.10", "SHOP A")
+    assign(app, "Padel", items(app)[0], remember="always")
+    app.post("/pay", json={"amount": 50, "merchant": "Lunch", "target": "Padel"})
+    a, b = saved(app)
+    res = app.post("/transactions/edit", json={"id": a["id"], "target": "House: Fuel", "amount": 200}).json()
+    assert res == {"status": "ok", "asks_next_time": True}
+    assert spent(app) == {"Padel": 50}
+    assert app.get("/house").json()["pockets"]["Fuel"]["spent"] == 200
+    buy(app, "10.00", "SHOP A")  # the wrong choice is no longer remembered
+    assert len(items(app)) == 1
+    before = saved(app)
+    for bad in ({"target": "Nope"}, {"target": "Own transfer"}, {"amount": 0}, {"amount": "x"}):
+        assert app.post("/transactions/edit", json={"id": b["id"], **bad}).json() == {"status": "invalid"}
+    assert app.post("/transactions/edit", json={"id": "nope"}).json() == {"status": "not_found"}
+    assert saved(app) == before and spent(app) == {"Padel": 50}
+    assert app.post("/transactions/remove", json={"id": b["id"]}).json() == {"status": "ok"}
+    assert app.post("/transactions/remove", json={"id": b["id"]}).json() == {"status": "not_found"}  # double tap
+    assert spent(app) == {}
+
+
+def test_take_payments_back_out_and_undo_skips(app):
+    with storage.open_store() as store:  # saved before payments had an id
+        store.set("log", [{"date": "2026-12-26T11:00:00+05:00", "amount": 15000.0, "merchant": "SOMEONE", "pocket": "Wife", "bank": "Meezan"}])
+        main.add_spent(store, "Wife", 15000.0)
+        main.add_pending(store, 70.0, "LATER", "2026-12-27T11:00:00+05:00", "Meezan")
+        main.add_pending(store, 80.0, "MINE", "2026-12-28T11:00:00+05:00", "Meezan", "person")
+    t = saved(app)[0]
+    assert saved(app)[0]["id"] == t["id"]  # the new id stays the same
+    app.post("/transactions/remove", json={"id": t["id"], "back": True})
+    assert spent(app) == {} and saved(app) == []
+    assert [p["merchant"] for p in items(app)] == ["SOMEONE", "LATER", "MINE"]
+    someone, later, mine = items(app)
+    assign(app, "Wife", someone)
+    app.post("/transactions/remove", json={"id": saved(app)[0]["id"]})
+    app.post("/skip", json={"id": later["id"]})
+    assign(app, "Own transfer", mine, remember="always")
+    kept = app.get("/all").json()["not_counted"]
+    assert [(k["merchant"], k["reason"]) for k in kept] == [("MINE", "own"), ("LATER", "skipped"), ("SOMEONE", "deleted")]
+    for k in kept:
+        assert app.post("/not-counted/back", json={"id": k["id"]}).json() == {"status": "ok"}
+    assert app.post("/not-counted/back", json={"id": kept[0]["id"]}).json() == {"status": "not_found"}
+    assert len(items(app)) == 3 and app.get("/all").json()["not_counted"] == []
+    buy(app, "80.00", "MINE")
+    assert len(items(app)) == 4  # asks again
+
+
+def test_fixing_an_earlier_month_leaves_this_month_alone(app):
+    for amount in (100, 200):
+        app.post("/pay", json={"amount": amount, "target": "Petrol"})
+    app.post("/reset")
+    app.post("/pay", json={"amount": 7, "target": "Petrol"})
+    a, b, c = saved(app)
+    assert [t["current"] for t in (a, b, c)] == [False, False, True]
+    assert app.post("/transactions/edit", json={"id": a["id"], "target": "Padel", "amount": 90}).json()["status"] == "ok"
+    assert app.post("/transactions/remove", json={"id": a["id"], "back": True}).json() == {"status": "earlier_month"}
+    app.post("/transactions/remove", json={"id": a["id"]})
+    assert spent(app) == {"Petrol": 7}
+    assert [t["current"] for t in saved(app)] == [False, True]
