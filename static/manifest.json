@@ -4,7 +4,7 @@
   "description": "Personal budget envelope tracker",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0F1F1A",
-  "theme_color": "#0F1F1A",
+  "background_color": "#FFFFFF",
+  "theme_color": "#FFFFFF",
   "icons": [{"src": "/icon.png", "sizes": "512x512", "type": "image/png"}]
 }
