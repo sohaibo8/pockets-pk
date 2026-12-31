@@ -14,10 +14,19 @@ empty data, because that would overwrite the real numbers with zeros.
 """
 import json
 import os
+import re
 import threading
 from contextlib import contextmanager
+from urllib.parse import quote
 
-DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+def safe_url(url):
+    """Escape a password pasted as it is. An @ or / in it would otherwise break the link."""
+    parts = re.fullmatch(r"(postgres(?:ql)?://[^:/@]+:)(.*)(@[^@]+)", url.strip())
+    if not parts or not re.search(r"[@:/?#\[\]\s]|%(?![0-9A-Fa-f]{2})", parts[2]):
+        return url.strip()
+    return parts[1] + quote(parts[2], safe="") + parts[3]
+
+DATABASE_URL = safe_url(os.environ.get("DATABASE_URL", ""))
 DATA_FILE = os.environ.get("DATA_FILE", "local-data.json")
 
 _lock = threading.Lock()
