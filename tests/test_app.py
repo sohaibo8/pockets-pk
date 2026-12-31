@@ -213,7 +213,6 @@ def test_new_pocket_works_like_the_others_and_survives_a_new_month(app):
     assert add(name=" ") == add(name="X", budget=-1) == "invalid"
     buy(app, "300.00", "SCHOOL")
     assign(app, "Kid's school", remember="always")
-    assert remove("Kid's school") == "in_use"
     assert remove("Open") == "ok"
     app.post("/reset")
     assert app.get("/status").json()["Kid's school"] == {"budget": 5000, "spent": 0}
@@ -241,7 +240,9 @@ def test_house_pockets_are_separate_and_start_again_each_month(app):
     assert spent(app) == {"Petrol": 30} and house_spent(app) == {"Petrol": 70}
     assert app.post("/pay", json={"amount": 5, "target": "House"}).json()["status"] == "invalid"
     remove = lambda name: app.post("/pockets/remove", json={"name": name, "house": True}).json()["status"]
-    assert (remove("Petrol"), remove("Gas bill"), remove("Gas bill")) == ("in_use", "ok", "invalid")
+    assert (remove("Petrol"), remove("Gas bill"), remove("Gas bill")) == ("ok", "ok", "invalid")
+    [t] = items(app)
+    assign(app, "House: Gardener", t)
     app.post("/reset")
     house = app.get("/house").json()
     assert house_spent(app) == {} and house["items"] == [] and [t["merchant"] for t in house["earlier"]] == ["PSO"]
@@ -342,3 +343,43 @@ def test_every_payment_out_gives_one_notification(app, monkeypatch):
         assert email(app, f"c{n}", **mail, quiet=True) == "auto_assigned"
     assert email(app, "d", sender="no-reply@meezanbank.com", subject="Credit Transaction Alert") == "income"
     assert got == []
+
+
+def test_edit_a_pocket_keeps_its_payments_and_remembered_shops(app):
+    def change(target, **body): return app.post("/pockets/edit", json={"target": target, **body}).json()["status"]
+    buy(app, "300.00", "PUMP")
+    assign(app, "Petrol", remember="always")
+    order = list(app.get("/status").json())
+    assert change("Petrol", name="Car fuel", budget=900) == "ok"
+    pockets = app.get("/status").json()
+    assert pockets["Car fuel"] == {"budget": 900, "spent": 300}
+    assert list(pockets) == ["Car fuel" if n == "Petrol" else n for n in order]
+    assert app.get("/transactions").json()[0]["pocket"] == "Car fuel"
+    assert buy(app, "50.00", "PUMP")["pocket"] == "Car fuel"
+    assert email(app, "m9") == "auto_assigned"  # PUMP, from MCB
+    assert email(app, "m10", body="Transaction Channel: ATM Transaction Amount: 1,500.00") == "pending"
+    assert items(app)[-1]["suggested"] == "Car fuel"
+    assert change("Car fuel", name="car FUEL") == "ok"  # only the capitals, and no limit any more
+    assert app.get("/status").json()["car FUEL"]["budget"] is None
+    assert change("car FUEL", name="Padel") == "exists"
+    assert change("car FUEL", name=" ") == change("Nope", name="X") == change("Wife", name="X", budget=-1) == "invalid"
+    total = app.get("/status").json()["car FUEL"]["spent"]
+    assert change("car FUEL", name="Fuel", house=True, kind="fixed") == "ok"
+    assert "car FUEL" not in app.get("/status").json()
+    assert app.get("/house").json()["pockets"]["Fuel"] == {"budget": None, "spent": total, "kind": "fixed"}
+    assert {t["pocket"] for t in app.get("/transactions").json()} == {"House: Fuel"}
+
+
+def test_deleting_a_pocket_sends_its_payments_back_to_waiting(app):
+    app.post("/pay", json={"amount": 5, "merchant": "OLD", "target": "Padel"})
+    app.post("/reset")
+    buy(app, "300.00", "COURT")
+    assign(app, "Padel", remember="always")
+    app.post("/pay", json={"amount": 20, "merchant": "BALLS", "target": "Padel"})
+    app.post("/pay", json={"amount": 7, "merchant": "GIFT", "target": "Wife"})
+    assert app.post("/pockets/remove", json={"name": "Padel"}).json() == {"status": "ok", "back": 2}
+    assert "Padel" not in app.get("/status").json()
+    assert [(t["merchant"], t["amount"]) for t in items(app)] == [("COURT", 300), ("BALLS", 20)]
+    assert [(t["merchant"], t["current"]) for t in app.get("/all").json()["transactions"]] == [("OLD", False), ("GIFT", True)]
+    assert spent(app) == {"Wife": 7}
+    assert buy(app, "10.00", "COURT")["status"] == "ok"  # asks again
