@@ -247,3 +247,13 @@ def test_house_pockets_are_separate_and_start_again_each_month(app):
     assert house_spent(app) == {} and house["items"] == [] and [t["merchant"] for t in house["earlier"]] == ["PSO"]
     app.post("/pay", json={"amount": 9, "target": "House: Gardener"})
     assert len(app.get("/house").json()["items"]) == 1
+
+
+def test_a_pasted_password_with_symbols_still_connects():
+    from psycopg.conninfo import conninfo_to_dict
+    for password in ("plain123", "a@b", "p@ss:w/o#r?d[1]", "50%off", "@@"):
+        got = conninfo_to_dict(storage.safe_url(f"postgresql://postgres.abc:{password}@db.example.com:6543/postgres"))
+        assert (got["password"], got["host"], got["port"], got["user"]) == (password, "db.example.com", "6543", "postgres.abc")
+    assert storage.safe_url("") == ""
+    already = "postgresql://u:a%40b@h:1/d"
+    assert storage.safe_url(already) == already
