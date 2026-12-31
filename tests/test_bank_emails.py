@@ -13,6 +13,7 @@ HABIB = "AL Habib Digital <AlHabib.Digital@bankalhabib.com>"
 MCB = "MCB Digital <mcblive@mcb.com.pk>"
 MCB_CARD = "debitcard.alert@mcb.com.pk"
 EASY = "e.statement@telenorbank.pk"
+HBL = "HBL Digital Banking <digital.banking@hbl.com>"
 
 DEBIT = "Debit Transaction Alert"
 TAIL = "<p>Branch : DHA BR</p><p>Transaction Date : 30-Dec-2026</p><p>Fee: Fee: Rs.40.00</p>"
@@ -44,6 +45,17 @@ SPENDING = [
      "<td>MY NAME</td><td>Receiver Name</td><td>FULL NAME</td><td>Receiver Number</td><td>-</td>" + EASY_END.format("Transfer amount"), 2000, "FULL NAME Some Bank", "person"),
     (EASY, "Money Transfer via Raast Payment", "Transaction Successful <td>Account Title</td><td>FULL NAME</td><td>Sender Name</td><td>MY NAME</td>"
      + EASY_END.format("Transfer amount"), 2000, "FULL NAME", "person"),
+    (MCB, "MCB Live – Bill Payment Successful", "You have successfully paid <b>PKR3,000.00</b> from your Account Number *0000 to SOME TELCO having Consumer No. *1111 "
+     "via MCB Live. Biller Name SOME TELCO Consumer ID *1111 For any query", 3000, "SOME TELCO", "shop"),
+    ("ep.notifications@easypaisa.com.pk", "Easypaisa - Some Shop", "You have successfully completed your payment using QR Code Payment Method. "
+     "Merchant Name: Some Shop<br>Order ID:<br>Amount: PKR. 190<br>Transaction ID: 1", 190, "Some Shop", "shop"),
+    ("ep.notifications@telenorbank.pk", "Easypaisa - Some Store", "You have successfully completed your payment using your Easypaisa Mobile Account. "
+     "Store Name: Some Store<br>Order ID: A1<br>Amount: PKR. 2,500.00<br>Transaction ID: 1", 2500, "Some Store", "shop"),
+    (HBL, "HBL Digital Banking | Send Money to Other Bank's Account", "You have successfully sent money to Other Bank's Account. <td>Amount</td><td>3322.00</td>"
+     "<td>From Account Title</td><td>ME</td><td>Beneficiary Account Title</td><td>FULL NAME</td><td>Beneficiary Bank Name</td><td>Some Bank</td><td>Mobile Number</td>",
+     3322, "FULL NAME Some Bank", "person"),
+    (HBL, "HBL Digital Banking | Mobile Top Up", "You have successfully conducted a Mobile Top Up. <td>Company</td><td>Some Telco</td><td>Mobile Number</td><td>03</td>"
+     "<td>Amount</td><td>1000</td><td>Source Account</td>", 1000, "Some Telco", "shop"),
 ]
 
 
@@ -66,3 +78,25 @@ def test_spending(sender, subject, body, amount, merchant, payee):
 def test_other_emails(sender, subject, kind):
     got = read_email(sender, subject, "Amount : USD 20.00")
     assert (got and got["kind"]) == kind
+
+
+@pytest.mark.parametrize("sender,subject,body,kind", [
+    # A new kind of money-out email is never ignored in silence.
+    (MCB, "MCB Live – Something New", "You have successfully paid PKR500.00 to A SHOP", "unreadable"),
+    (HABIB, "Something new", "Your account has been debited with PKR 500.00", "unreadable"),
+    (MCB, "MCB Live - Beneficiary Added Successfully", "You have successfully added A NAME", None),
+    (HBL, "HBL Mobile | Login", "You have successfully logged on to HBL Mobile on 30-Dec-2026 17:28", None),
+    (HBL, "HBL Digital Banking | Transaction Failure", "Your transaction was not processed", None),
+    ("info@bankalhabib.com", "Cyber Security", "Call us if your account has been debited without your knowledge", None),
+])
+def test_unknown_layouts(sender, subject, body, kind):
+    got = read_email(sender, subject, body)
+    assert (got and got["kind"]) == kind
+
+
+def test_script_and_app_watch_the_same_senders():
+    from bank_emails import BANKS
+    folder = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(folder, "google-script", "Code.gs")) as f:
+        script = f.read()
+    assert [s for s in BANKS if f"'{s}'" not in script] == []

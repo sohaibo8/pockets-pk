@@ -155,7 +155,7 @@ def test_phone_receives_readable_notification(app, monkeypatch):
     assert [m["title"] for m in got] == ["Notifications are on"]
 
     buy(app, "1,000.00", "SHOP A")
-    assert got[-1] == {"title": "PKR 1,000 spent", "body": "SHOP A. Tap to choose a pocket."}
+    assert got[-1] == {"title": "PKR 1,000 spent", "body": "SHOP A. Tap to choose a pocket.", "id": ""}
 
     reply["code"] = 410  # notifications turned off on the phone
     buy(app, "5.00", "SHOP B")
@@ -323,3 +323,22 @@ def test_fixing_an_earlier_month_leaves_this_month_alone(app):
     app.post("/transactions/remove", json={"id": a["id"]})
     assert spent(app) == {"Petrol": 7}
     assert [t["current"] for t in saved(app)] == [False, True]
+
+
+def test_every_payment_out_gives_one_notification(app, monkeypatch):
+    got, ids = [], []
+    monkeypatch.setattr(push, "notify", lambda title, body, item_id="": got.append((title, body)) or ids.append(item_id))
+    pay = {"sender": "mcblive@mcb.com.pk", "subject": "MCB Live - Bill Payment Successful",
+           "body": "You have successfully paid PKR3,000.00 from X. Biller Name A TELCO Consumer ID *1"}
+    for n, (target, line) in enumerate((("Padel", "Saved in Padel."), (main.OWN_TRANSFER, "Your own transfer, not counted."))):
+        mail = {**pay, "body": pay["body"].replace("A TELCO", f"TELCO {n}")}
+        assert email(app, f"a{n}", **mail) == "pending"
+        assert got.pop() == ("PKR 3,000 spent", f"TELCO {n}. Tap to choose a pocket.")
+        assert ids[-1] == items(app)[-1]["id"]  # tapping it opens this payment
+        assign(app, target, remember="always")
+        assert email(app, f"b{n}", **mail) == "auto_assigned"
+        assert got.pop()[1] == f"TELCO {n}. {line}"
+        assert email(app, f"b{n}", **mail) == "duplicate"
+        assert email(app, f"c{n}", **mail, quiet=True) == "auto_assigned"
+    assert email(app, "d", sender="no-reply@meezanbank.com", subject="Credit Transaction Alert") == "income"
+    assert got == []
