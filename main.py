@@ -66,7 +66,7 @@ def add_pending(store, amount, merchant, date=None, bank="", payee="shop"):
         "merchant": merchant,
         "bank": bank,
         "payee": payee,
-        "suggested": BANK_POCKET.get(bank),
+        "suggested": store.get("bank_pocket", BANK_POCKET).get(bank),
         "can_remember": merchant_key(merchant) not in NOT_A_MERCHANT,
     })
     store.set("pending", pending)
@@ -364,43 +364,98 @@ def add_payment(body: dict = Body(...)):
             return {"status": "invalid"}
     return {"status": "ok", "pocket": target, "amount": amount}
 
-@app.post("/pockets/add")
-def add_pocket(body: dict = Body(...)):
-    """{name, budget, house, kind}: no budget means no limit. house puts it on the House tab,
-    where kind is "fixed" or "variable"."""
+def read_pocket(body):
+    """The name, budget and kind in a request, or None if they make no sense."""
     name = " ".join(str(body.get("name") or "").split())[:30]
     budget = body.get("budget")
-    house = bool(body.get("house"))
     kind = body.get("kind") or "variable"
     if budget is not None:
         budget = read_amount(budget)
         if budget is None:
-            return {"status": "invalid"}
+            return None
     if not name or kind not in KINDS:
+        return None
+    return name, budget, kind
+
+def name_taken(name, pockets):
+    taken = {n.lower() for n in pockets} | {OWN_TRANSFER.lower(), "house"}
+    return name.lower() in taken or name.lower().startswith("house:")
+
+@app.post("/pockets/add")
+def add_pocket(body: dict = Body(...)):
+    """{name, budget, house, kind}: no budget means no limit. house puts it on the House tab,
+    where kind is "fixed" or "variable"."""
+    fields = read_pocket(body)
+    house = bool(body.get("house"))
+    if not fields:
         return {"status": "invalid"}
+    name, budget, kind = fields
     with open_store() as store:
         pockets = load_house(store) if house else load_pockets(store)
-        taken = {n.lower() for n in pockets} | {OWN_TRANSFER.lower(), "house"}
-        if name.lower() in taken or name.lower().startswith("house:"):
+        if name_taken(name, pockets):
             return {"status": "exists"}
         pockets[name] = {"budget": budget, "spent": 0, **({"kind": kind} if house else {})}
         store.set("house_pockets" if house else "pockets", pockets)
     return {"status": "ok", "pocket": name}
 
+@app.post("/pockets/edit")
+def edit_pocket(body: dict = Body(...)):
+    """{target, name, budget, house, kind}: change a pocket, or move it between his pockets and House.
+    Its spending, payments and remembered shops go with it."""
+    fields = read_pocket(body)
+    old = str(body.get("target") or "")
+    house, was_house = bool(body.get("house")), old.startswith(HOUSE_PREFIX)
+    old_name = old[len(HOUSE_PREFIX):] if was_house else old
+    if not fields:
+        return {"status": "invalid"}
+    name, budget, kind = fields
+    with open_store() as store:
+        groups = {False: load_pockets(store), True: load_house(store)}
+        if old_name not in groups[was_house]:
+            return {"status": "invalid"}
+        others = [n for n in groups[house] if house != was_house or n != old_name]
+        if name_taken(name, others):
+            return {"status": "exists"}
+        changed = {"budget": budget, "spent": groups[was_house][old_name]["spent"], **({"kind": kind} if house else {})}
+        if house == was_house:  # keep its place in the list
+            groups[house] = {name if n == old_name else n: changed if n == old_name else p
+                             for n, p in groups[house].items()}
+        else:
+            del groups[was_house][old_name]
+            groups[house][name] = changed
+        store.set("pockets", groups[False])
+        store.set("house_pockets", groups[True])
+        new = (HOUSE_PREFIX if house else "") + name
+        if new != old:
+            def moved(value): return new if value == old else value
+            store.set("log", [{**t, "pocket": moved(t["pocket"])} for t in load_log(store)])
+            store.set("merchants", {k: moved(v) for k, v in store.get("merchants", {}).items()})
+            store.set("pending", [{**t, "suggested": moved(t.get("suggested"))} for t in store.get("pending", [])])
+            store.set("bank_pocket", {k: moved(v) for k, v in store.get("bank_pocket", BANK_POCKET).items()})
+            store.set("last_auto", None)
+    return {"status": "ok", "pocket": new}
+
 @app.post("/pockets/remove")
 def remove_pocket(body: dict = Body(...)):
-    """{name, house}. Only an unused pocket can go, so no spending ever disappears."""
+    """{name, house}. This month's payments in it go back to waiting, so no spending ever disappears.
+    Payments from earlier months stay in the report under the old name."""
     house = bool(body.get("house"))
     with open_store() as store:
         pockets = load_house(store) if house else load_pockets(store)
         name = body.get("name")
         if name not in pockets:
             return {"status": "invalid"}
-        if pockets[name]["spent"]:
-            return {"status": "in_use"}
+        target = (HOUSE_PREFIX if house else "") + name
+        log, start = load_log(store), store.get("month_log_start", 0)
+        back = [t for t in log[start:] if t["pocket"] == target]
+        store.set("log", log[:start] + [t for t in log[start:] if t["pocket"] != target])
+        for t in back:
+            back_to_pending(store, t)
+        store.set("merchants", {k: v for k, v in store.get("merchants", {}).items() if v != target})
+        store.set("last_auto", None)
         del pockets[name]
         store.set("house_pockets" if house else "pockets", pockets)
-    return {"status": "ok"}
+    return {"status": "ok", "back": len(back)}
 
 @app.post("/transactions/edit")
 def edit_transaction(body: dict = Body(...)):
