@@ -44,6 +44,7 @@ DEFAULT_POCKETS = {
 BANK_POCKET = {"Easypaisa": "Groceries & Misc", "MCB": "Petrol"}
 
 MAX_SEEN = 3000
+MAX_NOT_COUNTED = 300
 
 def load_pockets(store): return store.get("pockets", copy.deepcopy(DEFAULT_POCKETS))
 
@@ -97,30 +98,68 @@ def parse_sms(sms: str):
             merchant = sent_match.group(1).strip()
     return amount, merchant
 
-def log_transaction(store, amount, merchant, pocket_name, date=None, bank=""):
+def load_log(store):
+    """Saved payments, oldest first. Ones saved before payments had an id get one here."""
     log = store.get("log", [])
+    if any("id" not in t for t in log):
+        log = [{"id": uuid.uuid4().hex, **t} for t in log]
+        store.set("log", log)
+    return log
+
+def log_transaction(store, amount, merchant, pocket_name, date=None, bank="", payee="shop"):
+    log = load_log(store)
     log.append({
+        "id": uuid.uuid4().hex,
         "date": date or now(),
         "amount": amount,
         "merchant": merchant,
         "pocket": pocket_name,
         "bank": bank,
+        "payee": payee,
     })
     store.set("log", log)
 
-def file_transaction(store, target, amount, merchant, date=None, bank=""):
-    """Record spending under a pocket, a House pocket or Own transfer. False if there is no such choice."""
-    if target == OWN_TRANSFER:
-        return True
+def keep_not_counted(store, t, reason):
+    """Remember a payment that is not spending, so a wrong tap can be undone."""
+    entry = {k: t.get(k, "") for k in ("date", "amount", "merchant", "bank")}
+    entry.update(id=uuid.uuid4().hex, payee=t.get("payee", "person"), reason=reason)
+    store.set("not_counted", (store.get("not_counted", []) + [entry])[-MAX_NOT_COUNTED:])
+
+def add_spent(store, target, amount):
+    """Change what a pocket or House pocket has spent. False if there is no such pocket."""
     is_house = str(target).startswith(HOUSE_PREFIX)
     pockets = load_house(store) if is_house else load_pockets(store)
     name = target[len(HOUSE_PREFIX):] if is_house else target
     if name not in pockets:
         return False
-    pockets[name]["spent"] += amount
+    pockets[name]["spent"] = round(pockets[name]["spent"] + amount, 2)
     store.set("house_pockets" if is_house else "pockets", pockets)
-    log_transaction(store, amount, merchant, target, date, bank)
     return True
+
+def file_transaction(store, target, amount, merchant, date=None, bank="", payee="shop"):
+    """Record spending under a pocket, a House pocket or Own transfer. False if there is no such choice."""
+    if target == OWN_TRANSFER:
+        keep_not_counted(store, {"date": date or now(), "amount": amount, "merchant": merchant,
+                                 "bank": bank, "payee": payee}, "own")
+        return True
+    if not add_spent(store, target, amount):
+        return False
+    log_transaction(store, amount, merchant, target, date, bank, payee)
+    return True
+
+def forget_choice(store, merchant, amount, target):
+    """Stop filing this name under a pocket that turned out wrong. True if it was remembered."""
+    merchants = store.get("merchants", {})
+    wrong = [k for k in (merchant_key(merchant), merchant_key(merchant, amount)) if merchants.get(k) == target]
+    for k in wrong:
+        del merchants[k]
+    if wrong:
+        store.set("merchants", merchants)
+    return bool(wrong)
+
+def back_to_pending(store, t):
+    add_pending(store, t["amount"], t["merchant"], t["date"], t.get("bank", ""), t.get("payee", "person"))
+    store.set("pending", sorted(store.get("pending", []), key=lambda p: datetime.fromisoformat(p["date"])))
 
 @app.get("/", response_class=HTMLResponse)
 async def serve_app():
@@ -186,7 +225,7 @@ def record_transaction(store, amount, merchant, date=None, bank="", payee="shop"
     """File it under the remembered choice and return that choice, or add it to pending."""
     remembered = store.get("merchants", {})
     target = remembered.get(merchant_key(merchant, amount)) or remembered.get(merchant_key(merchant))
-    if not target or not file_transaction(store, target, amount, merchant, date, bank):
+    if not target or not file_transaction(store, target, amount, merchant, date, bank, payee):
         add_pending(store, amount, merchant, date, bank, payee)
         return None
     if target != OWN_TRANSFER and not target.startswith(HOUSE_PREFIX):
@@ -250,7 +289,7 @@ def assign_pocket(body: dict = Body(...)):
             # "Always" also covers the ones from the same place that are already waiting.
             done = [p for p in pending if key_of(p) == key]
         for p in done:
-            if not file_transaction(store, target, p["amount"], p["merchant"], p["date"], p["bank"]):
+            if not file_transaction(store, target, p["amount"], p["merchant"], p["date"], p["bank"], p["payee"]):
                 store.changes.clear()
                 return {"status": "invalid"}
         store.set("pending", [p for p in pending if p not in done])
@@ -263,6 +302,7 @@ def skip_transaction(body: dict = Body(default={})):
         t = find_pending(pending, body.get("id"))
         if t:
             store.set("pending", [p for p in pending if p["id"] != t["id"]])
+            keep_not_counted(store, t, "skipped")
         return {"status": "skipped"}
 
 @app.post("/change")
@@ -351,27 +391,110 @@ def remove_pocket(body: dict = Body(...)):
         store.set("house_pockets" if house else "pockets", pockets)
     return {"status": "ok"}
 
+@app.post("/transactions/edit")
+def edit_transaction(body: dict = Body(...)):
+    """{id, amount, merchant, target}: correct a saved payment. Anything left out stays the same."""
+    with open_store() as store:
+        log = load_log(store)
+        i = next((i for i, t in enumerate(log) if t["id"] == body.get("id")), None)
+        if i is None:
+            return {"status": "not_found"}
+        old = log[i]
+        amount = read_amount(body.get("amount", old["amount"]))
+        target = body.get("target") or old["pocket"]
+        if amount is None or target == OWN_TRANSFER:
+            return {"status": "invalid"}
+        # Payments from earlier months are no longer in what the pockets show.
+        if i >= store.get("month_log_start", 0):
+            add_spent(store, old["pocket"], -old["amount"])
+            if not add_spent(store, target, amount):
+                store.changes.clear()
+                return {"status": "invalid"}
+        elif target != old["pocket"] and not add_spent(store, target, 0):
+            return {"status": "invalid"}
+        forgot = target != old["pocket"] and forget_choice(store, old["merchant"], old["amount"], old["pocket"])
+        merchant = str(body.get("merchant") or "").strip() or old["merchant"]
+        log[i] = {**old, "amount": amount, "merchant": merchant, "pocket": target}
+        store.set("log", log)
+        store.set("last_auto", None)
+        return {"status": "ok", "asks_next_time": forgot}
+
+@app.post("/transactions/remove")
+def remove_transaction(body: dict = Body(...)):
+    """{id, back}: take a saved payment out of its pocket. back puts it with the waiting ones again;
+    otherwise a bank payment moves to "not counted" and one he typed in is deleted."""
+    with open_store() as store:
+        log = load_log(store)
+        i = next((i for i, t in enumerate(log) if t["id"] == body.get("id")), None)
+        if i is None:
+            return {"status": "not_found"}
+        start = store.get("month_log_start", 0)
+        if body.get("back") and i < start:
+            return {"status": "earlier_month"}  # it would count again, in the wrong month
+        t = log.pop(i)
+        if i >= start:
+            add_spent(store, t["pocket"], -t["amount"])
+        else:
+            store.set("month_log_start", start - 1)
+        store.set("log", log)
+        store.set("last_auto", None)
+        if body.get("back"):
+            forget_choice(store, t["merchant"], t["amount"], t["pocket"])
+            back_to_pending(store, t)
+        elif t.get("bank"):
+            keep_not_counted(store, t, "deleted")
+        return {"status": "ok"}
+
+@app.post("/not-counted/back")
+def count_after_all(body: dict = Body(...)):
+    """{id}: a payment he skipped, deleted or called his own transfer goes back to waiting."""
+    with open_store() as store:
+        kept = store.get("not_counted", [])
+        t = next((t for t in kept if t["id"] == body.get("id")), None)
+        if not t:
+            return {"status": "not_found"}
+        store.set("not_counted", [k for k in kept if k["id"] != t["id"]])
+        if t["reason"] == "own":
+            forget_choice(store, t["merchant"], t["amount"], OWN_TRANSFER)
+        back_to_pending(store, t)
+        return {"status": "ok"}
+
 @app.get("/status")
 def get_status():
     with open_store() as store:
         return load_pockets(store)
 
+def newest_first(entries):
+    return sorted(entries, key=lambda t: datetime.fromisoformat(t["date"]), reverse=True)
+
 @app.get("/transactions")
 def get_transactions():
     with open_store() as store:
-        return store.get("log", [])
+        return load_log(store)
+
+def house_view(store):
+    log, start = load_log(store), store.get("month_log_start", 0)
+    def of_house(entries): return newest_first(t for t in entries if t["pocket"].startswith(HOUSE_PREFIX))
+    return {"pockets": load_house(store), "items": of_house(log[start:]), "earlier": of_house(log[:start])}
 
 @app.get("/house")
 def get_house():
     """House pockets, and House payments newest first: filed since the last reset, and earlier ones."""
     with open_store() as store:
-        log = store.get("log", [])
+        return house_view(store)
+
+@app.get("/all")
+def get_all():
+    """Everything the app shows, in one go: each separate request costs a trip to the database."""
+    with open_store() as store:
         start = store.get("month_log_start", 0)
-        pockets = load_house(store)
-    def newest_first(entries):
-        return sorted((t for t in entries if t["pocket"].startswith(HOUSE_PREFIX)),
-                      key=lambda t: datetime.fromisoformat(t["date"]), reverse=True)
-    return {"pockets": pockets, "items": newest_first(log[start:]), "earlier": newest_first(log[:start])}
+        return {
+            "pockets": load_pockets(store),
+            "house": house_view(store),
+            "pending": store.get("pending", []),
+            "transactions": [{**t, "current": i >= start} for i, t in enumerate(load_log(store))],
+            "not_counted": newest_first(store.get("not_counted", [])),
+        }
 
 @app.post("/reset")
 def reset_pockets():
