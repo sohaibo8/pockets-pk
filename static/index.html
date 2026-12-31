@@ -91,6 +91,7 @@ input::placeholder{color:#70778A}
 .card.done[aria-pressed=true]{background:#F1F4FE}
 .card .bar.warn{color:#E5A300}
 .card.add{align-items:center;justify-content:center;gap:2px;border:1px dashed #9AA1B3;color:var(--muted);font-size:14px;font-weight:500}
+.create-btn{display:block;width:100%;min-height:54px;margin-top:14px;padding:12px;border:1px dashed var(--blue);border-radius:14px;color:var(--blue);font-size:16px;font-weight:600}
 .card.add b{font-size:30px;line-height:1;font-weight:400;color:var(--text)}
 .icon{flex:none;display:grid;place-items:center;width:36px;height:36px;border-radius:10px;font-size:17px;font-weight:600;background:var(--raised);color:var(--blue)}
 .icon svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
@@ -163,6 +164,8 @@ button.row:active{background:var(--raised)}
 dialog{position:fixed;inset:auto 0 0;margin:0 auto;width:100%;max-width:560px;max-height:90dvh;overflow-y:auto;border:0;border-radius:22px 22px 0 0;background:var(--ink);color:var(--text);padding:20px 20px calc(var(--safe) + 16px)}
 dialog::backdrop{background:rgba(18,23,43,.42)}
 dialog h2{margin:0 0 4px;font-size:22px}
+/* On Pay the button sits right under the amount, where the keyboard can not hide it, and stays in view while scrolling. */
+.pay-bar{position:sticky;top:0;z-index:5;margin:0 -16px 4px;padding:calc(env(safe-area-inset-top,0px) + 8px) 16px 10px;background:var(--ink)}
 dialog .save-bar{background:linear-gradient(transparent,var(--ink) 12px)}
 dialog .save-bar{bottom:calc(-16px - var(--safe))}
 .sheet-top{display:flex;gap:12px;align-items:flex-start;margin-bottom:12px}
@@ -185,10 +188,10 @@ dialog .save-bar{bottom:calc(-16px - var(--safe))}
     <button class="waiting" id="waiting" onclick="showPending()" hidden></button>
     <form onsubmit="event.preventDefault();savePayment()">
       <div class="amount"><label for="pay-amount">PKR</label><input id="pay-amount" type="text" data-money inputmode="decimal" placeholder="0" autocomplete="off" oninput="renderSave()"></div>
+      <div class="pay-bar"><button class="main-btn" id="pay-btn"></button></div>
       <div id="chart"><canvas id="field" aria-hidden="true"></canvas><div id="chart-note"></div></div>
       <div id="pay-chooser"></div>
       <input class="field" id="pay-note" type="text" maxlength="60" placeholder="Note (optional)" aria-label="Note" autocomplete="off">
-      <div class="save-bar"><button class="main-btn" id="pay-btn"></button></div>
     </form>
     <div id="pending" style="scroll-margin-top:16px"></div>
     <div class="notice" id="push-notice" style="margin-top:18px" hidden><div id="push-text"></div><button class="main-btn" id="push-btn" onclick="enablePush()">Turn on notifications</button></div>
@@ -238,7 +241,7 @@ dialog .save-bar{bottom:calc(-16px - var(--safe))}
     <label class="label">Monthly amount (leave empty for no limit)<input class="field" id="new-budget" type="text" data-money inputmode="numeric" autocomplete="off"></label>
     <label class="label" id="new-kind-row">Type<select class="field" id="new-kind"><option value="variable">Variable: changes each month</option><option value="fixed">Fixed: paid every month</option></select></label>
     <div class="error" id="new-error" role="alert"></div>
-    <button class="main-btn" style="margin-top:18px">Add pocket</button>
+    <button class="main-btn" style="margin-top:18px" id="new-save">Add pocket</button>
   </form>
 </dialog>
 <div id="toast" role="status"></div>
@@ -397,12 +400,14 @@ function renderChooser(id) {
   if(!c || !$(id)) return;
   if(c.target && c.target !== 'Own transfer' && !find(c.target)) c.target = null;
   const tile = target => pocketCard(target, `aria-pressed="${target===c.target}" onclick="choose('${id}',this.dataset.target)"`);
-  const add = addCard(c.scope==='house', id);
+  // With an amount waiting, a new pocket gets that amount straight away.
+  const add = c.amount ? '' : addCard(c.scope==='house', id);
+  const create = c.amount ? `<p class="sub" style="margin:18px 0 0;text-align:center">None of these fit?</p><button type="button" class="create-btn" style="margin-top:8px" onclick="openNewPocket(${c.scope==='house'},'${id}')">+ Create a new ${c.scope==='house' ? 'house ' : ''}pocket</button>` : '';
   const groups = houseGroups();
   $(id).innerHTML = `<div class="switch"><button type="button" aria-pressed="${c.scope==='mine'}" onclick="setScope('${id}','mine')">My pockets</button><button type="button" aria-pressed="${c.scope==='house'}" onclick="setScope('${id}','house')">House</button></div>` +
     (c.scope === 'mine'
       ? `<div class="cards">${Object.keys(pockets).map(tile).join('')}${add}</div>`
-      : groups.map(([title,names],i)=>`<div class="kind">${title}</div><div class="cards">${names.map(n=>tile(HOUSE+n)).join('')}${i===groups.length-1?add:''}</div>`).join('') || `<div class="cards">${add}</div>`);
+      : groups.map(([title,names],i)=>`<div class="kind">${title}</div><div class="cards">${names.map(n=>tile(HOUSE+n)).join('')}${i===groups.length-1?add:''}</div>`).join('') || `<div class="cards">${add}</div>`) + create;
   c.onChange(c.target);
 }
 function setScope(id, scope) { Object.assign(choosers[id], {scope, target:null}); renderChooser(id); }
@@ -411,9 +416,7 @@ function choose(id, target) { choosers[id].target = target; choosers[id].scope =
 // ---- Pay tab ----
 function renderSave() {
   const amount = money('pay-amount'), target = choosers['pay-chooser'] && choosers['pay-chooser'].target;
-  const button = $('pay-btn');
-  button.disabled = !(amount > 0 && target);
-  button.textContent = !(amount > 0) ? 'Enter an amount' : !target ? 'Choose a pocket' : `Save ${pkr(amount)} in ${shortName(target)}`;
+  $('pay-btn').textContent = !(amount > 0) ? 'Enter an amount' : !target ? 'Choose a pocket' : `Save ${pkr(amount)} in ${shortName(target)}`;
 }
 
 async function pay(button, amount, note, target) {
@@ -425,14 +428,33 @@ async function pay(button, amount, note, target) {
   return true;
 }
 
+// The button always does the next thing: ask for the amount, then the pocket, then save.
 async function savePayment() {
-  const amount = money('pay-amount'), target = choosers['pay-chooser'].target;
-  if(!(amount > 0) || !target || $('pay-btn').disabled) return;
-  if(!await pay($('pay-btn'), amount, $('pay-note').value, target)) return;
+  const target = choosers['pay-chooser'].target;
+  if(!(money('pay-amount') > 0)) $('pay-amount').focus();
+  else if(!target) openChoose();
+  else await saveIn(target, $('pay-btn'));
+}
+async function saveIn(target, button) {
+  const amount = money('pay-amount');
+  if(button.disabled || !await pay(button, amount, $('pay-note').value, target)) return;
   $('pay-amount').value = $('pay-note').value = '';
   choosers['pay-chooser'].target = null;
+  renderSave();
+  sheet.close();
   toast(`Saved ${pkr(amount)} in ${shortName(target)}`);
   await refresh();
+}
+function openChoose() {
+  $('sheet-title').textContent = pkr(money('pay-amount'));
+  $('sheet-sub').textContent = 'Which pocket is this for?';
+  $('sheet-body').innerHTML = '<div id="sheet-chooser"></div><div class="save-bar"><button class="main-btn" id="sheet-save"></button></div>';
+  $('sheet-save').onclick = () => saveIn(choosers['sheet-chooser'].target, $('sheet-save'));
+  chooser('sheet-chooser',{amount:money('pay-amount'), onChange:target=>{
+    $('sheet-save').disabled = !target;
+    $('sheet-save').textContent = target ? `Save in ${shortName(target)}` : 'Tap a pocket above';
+  }});
+  showSheet();
 }
 
 function renderPending() {
@@ -443,6 +465,14 @@ function renderPending() {
   $('pending').innerHTML = n ? '<h2>From your banks</h2><div class="rows">' + pending.map(t=>
     `<button class="row" onclick="openPending('${t.id}')"><span class="body"><span class="name">${esc(t.merchant)}</span><br><span class="sub">${t.bank?esc(t.bank)+', ':''}${day(t.date)}</span></span>
      <span class="end"><span style="font-size:16px">${pkr(t.amount)}</span><br><span class="warn">Choose pocket</span></span></button>`).join('') + '</div>' : '';
+}
+// A tapped notification opens its payment: to choose a pocket, or to correct one that was filed by itself.
+function openFromNotification(id) {
+  switchTab('home');
+  if(newDialog.open) newDialog.close();
+  if(pending.some(t=>t.id===id)) openPending(id);
+  else if(everything.some(t=>t.id===id)) openEdit(id);
+  else if(pending.length) showPending();
 }
 function showPending() { $('pending').scrollIntoView({behavior:'smooth'}); }
 
@@ -513,9 +543,9 @@ function openPending(id) {
   $('sheet-save').onclick = () => {const target = choosers['sheet-chooser'].target; finish('/assign',{id, target, remember:remember()},`Saved ${pkr(t.amount)} in ${shortName(target)}`);};
   $('sheet-own').onclick = () => finish('/assign',{id, target:own, remember:remember()},'Not counted: your own transfer');
   $('sheet-skip').onclick = () => finish('/skip',{id},'Skipped');
-  chooser('sheet-chooser',{target:t.suggested in pockets ? t.suggested : null, onChange:target=>{
+  chooser('sheet-chooser',{amount:t.amount, target:t.suggested in pockets ? t.suggested : null, onChange:target=>{
     $('sheet-save').disabled = !target;
-    $('sheet-save').textContent = target ? `Save in ${shortName(target)}` : 'Choose a pocket';
+    $('sheet-save').textContent = target ? `Save in ${shortName(target)}` : 'Tap a pocket above';
   }});
   showSheet();
 }
@@ -583,18 +613,25 @@ function openNewPocket(forHouse, fromChooser) {
   $('new-kind-row').hidden = !forHouse;
   $('new-name').value = $('new-budget').value = $('new-error').textContent = '';
   $('new-kind').value = 'variable';
+  const c = choosers[newFrom];
+  $('new-save').textContent = c && c.amount ? `Create and add ${pkr(c.amount)}` : 'Add pocket';
   newDialog.showModal();
 }
 
 async function saveNewPocket() {
   const name = $('new-name').value.trim(), limit = $('new-budget').value;
   if(!name){$('new-error').textContent='Enter a name';return;}
+  const button = $('new-save');
+  if(button.disabled) return;
+  button.disabled = true;
   const res = await postJSON('/pockets/add',{name, budget:limit === '' ? null : money('new-budget'), house:newForHouse, kind:$('new-kind').value});
+  button.disabled = false;
   if(!res) return;
   if(res.status !== 'ok'){$('new-error').textContent = res.status === 'exists' ? 'You already have a pocket with this name' : 'Enter an amount above zero, or leave it empty';return;}
   newDialog.close();
   await refresh();
   if(newFrom) choose(newFrom, (newForHouse ? HOUSE : '')+res.pocket);
+  if(newFrom && choosers[newFrom].amount) { $('sheet-save').click(); return; }
   toast(`Added ${res.pocket}`);
 }
 
@@ -656,7 +693,7 @@ function renderDays() {
   const top = Math.max(...amounts)/8, size = 10**Math.floor(Math.log10(top||1)), unit = [1,2,5,10].map(m=>m*size).find(u=>u >= top) || 1000;
   const date = d => midnight(-d), name = d => d ? date(d).toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'}) : 'Today';
   const balls = n => { let html = ''; for(let left=n/unit; left > .001; left--) html = `<i${left < 1 ? ` style="width:${Math.max(4,12*Math.sqrt(left))}px;height:${Math.max(4,12*Math.sqrt(left))}px"` : ''}></i>`+html; return html || '<i class="none"></i>'; };
-  $('by-day').innerHTML = `<h2>${name(pickedDay)}: ${pkr(amounts[pickedDay+13])}</h2><div class="sub">Last 14 days. One full ball is ${pkr(unit)}. Tap a day.</div>
+  $('by-day').innerHTML = `<h2>${name(pickedDay)}: ${pkr(amounts[pickedDay+13])}</h2><div class="sub">${top ? `Last 14 days. One full ball is ${pkr(unit)}. Tap a day.` : 'Nothing saved in the last 14 days'}</div>
     <div class="days">${days.map((d,i)=>`<button aria-pressed="${d===pickedDay}" aria-label="${name(d)}: ${pkr(amounts[i])}" onclick="pickedDay=${d};renderDays()">${balls(amounts[i])}<span>${date(d).getDate()}</span></button>`).join('')}</div>`;
 }
 function moneyBars(title, list, key, look='') {
@@ -731,7 +768,7 @@ let clock = 40, lastFrame = 0, boost = 0, model = null;
 function spin() { boost = 1; placeChart(); }  // a quick run on every saved payment and tab change
 function placeChart() {
   const tab = document.querySelector('main > section:not([hidden])').id.slice(4);
-  const hero = document.querySelector(`#tab-${tab} .amount, #tab-${tab} > .summary`);
+  const hero = document.querySelector(`#tab-${tab} .pay-bar, #tab-${tab} > .summary`);
   if(hero.nextElementSibling !== $('chart')) hero.after($('chart'));
   model = monthModel({home:'mine',pockets:'mine',house:'house',report:'all'}[tab]);
   $('chart').hidden = tab === 'report' && (reportView !== 'Dashboard' || period !== 'This month') || tab === 'home' && !model.spent;
@@ -855,13 +892,15 @@ async function init() {
   chooser('pay-chooser',{onChange:renderSave});
   switchTab('home');
   await refresh();
+  const tapped = new URLSearchParams(location.search).get('pay');
+  if(tapped) { history.replaceState(null,'','/'); openFromNotification(tapped); }
   getJSON('/health').then(h=>{$('storage-notice').hidden = h.permanent_storage;}).catch(()=>{});
   setupPush();
   setInterval(()=>{if(!document.hidden) refresh();},30000);
   // Opening the app from a notification shows the new item straight away.
   document.addEventListener('visibilitychange',()=>{if(!document.hidden) refresh();});
   if('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message',e=>{
-    if(e.data==='show-pending'){switchTab('home');refresh().then(showPending);}
+    if(e.data && e.data.show==='payment') refresh().then(()=>openFromNotification(e.data.id));
   });
 }
 init();

@@ -1,4 +1,4 @@
-const CACHE = 'pockets-pk-v2';
+const CACHE = 'pockets-pk-v3';
 
 self.addEventListener('install', e => {
   self.skipWaiting();
@@ -40,16 +40,18 @@ self.addEventListener('push', e => {
   try { msg = e.data.json(); } catch (err) {}
   e.waitUntil(self.registration.showNotification(msg.title || 'Pockets PK', {
     body: msg.body || 'A new transaction needs a pocket.',
-    icon: '/icon.png'
+    icon: '/icon.png',
+    data: {id: msg.id || ''}
   }));
 });
 
 self.addEventListener('notificationclick', e => {
   e.notification.close();
+  const id = (e.notification.data && e.notification.data.id) || '';
   e.waitUntil((async () => {
     const [page] = await self.clients.matchAll({type: 'window', includeUncontrolled: true});
-    if (!page) return self.clients.openWindow('/');
-    page.postMessage('show-pending');
+    if (!page) return self.clients.openWindow(id ? '/?pay=' + encodeURIComponent(id) : '/');
+    page.postMessage({show: 'payment', id});
     return page.focus();
   })());
 });
