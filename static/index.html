@@ -91,6 +91,9 @@ input::placeholder{color:#70778A}
 .card.done[aria-pressed=true]{background:#F1F4FE}
 .card .bar.warn{color:#E5A300}
 .card.add{align-items:center;justify-content:center;gap:2px;border:1px dashed #9AA1B3;color:var(--muted);font-size:14px;font-weight:500}
+.two-btns{display:flex;gap:10px;margin-top:12px}
+.two-btns button{flex:1;min-height:50px;border:1px solid var(--line);border-radius:14px;font-size:16px;font-weight:600;color:var(--blue)}
+.two-btns .bad{color:var(--bad)}
 .create-btn{display:block;width:100%;min-height:54px;margin-top:14px;padding:12px;border:1px dashed var(--blue);border-radius:14px;color:var(--blue);font-size:16px;font-weight:600}
 .card.add b{font-size:30px;line-height:1;font-weight:400;color:var(--text)}
 .icon{flex:none;display:grid;place-items:center;width:36px;height:36px;border-radius:10px;font-size:17px;font-weight:600;background:var(--raised);color:var(--blue)}
@@ -200,7 +203,7 @@ dialog .save-bar{bottom:calc(-16px - var(--safe))}
   <section id="tab-pockets" hidden>
     <div class="summary" id="pockets-summary"></div>
     <div class="stats" id="pockets-stats"></div>
-    <h2>Tap a pocket to add or edit payments</h2>
+    <h2>Tap a pocket to pay, edit or delete it</h2>
     <div class="cards" id="pockets-list"></div>
     <button class="plain-btn" style="margin-top:8px" onclick="startNewMonth()">Start a new month</button>
   </section>
@@ -239,10 +242,16 @@ dialog .save-bar{bottom:calc(-16px - var(--safe))}
     <div class="sheet-top"><div class="body"><h2 id="new-title"></h2></div><button type="button" class="close" aria-label="Close" onclick="newDialog.close()">×</button></div>
     <label class="label">Name<input class="field" id="new-name" type="text" maxlength="30" autocomplete="off"></label>
     <label class="label">Monthly amount (leave empty for no limit)<input class="field" id="new-budget" type="text" data-money inputmode="numeric" autocomplete="off"></label>
+    <label class="label" id="new-place-row">Where<select class="field" id="new-place" onchange="$('new-kind-row').hidden = this.value !== 'house'"><option value="mine">My pockets</option><option value="house">House</option></select></label>
     <label class="label" id="new-kind-row">Type<select class="field" id="new-kind"><option value="variable">Variable: changes each month</option><option value="fixed">Fixed: paid every month</option></select></label>
     <div class="error" id="new-error" role="alert"></div>
     <button class="main-btn" style="margin-top:18px" id="new-save">Add pocket</button>
   </form>
+</dialog>
+<dialog id="ask" aria-labelledby="ask-title">
+  <h2 id="ask-title"></h2><p id="ask-text" style="margin:8px 0 18px;line-height:1.45"></p>
+  <button class="main-btn" id="ask-yes" style="background:var(--bad)"></button>
+  <button class="plain-btn" style="margin-top:6px" onclick="$('ask').close()">Cancel</button>
 </dialog>
 <div id="toast" role="status"></div>
 
@@ -282,11 +291,19 @@ async function postJSON(url,data){
     return await res.json();
   }catch(e){toast('Not saved. Check your connection and try again.',true);return null;}
 }
+// Our own question panel: some browsers never show the built-in one.
+function ask(title, text, yes) {
+  $('ask-title').textContent = title; $('ask-text').textContent = text; $('ask-yes').textContent = yes;
+  $('ask').returnValue = '';
+  $('ask-yes').onclick = () => $('ask').close('yes');
+  $('ask').showModal();
+  return new Promise(done => { $('ask').onclose = () => done($('ask').returnValue === 'yes'); });
+}
 let toastTimer;
 function toast(text, bad) {
   const el = $('toast');
   // An open panel covers the page, so the message has to sit inside it.
-  (document.querySelector('dialog[open]')||document.body).append(el);
+  ([...document.querySelectorAll('dialog[open]')].pop()||document.body).append(el);
   el.textContent = text;
   el.className = bad ? 'show bad' : 'show';
   if(!bad) spin();
@@ -486,7 +503,7 @@ function openPay(target) {
       <div class="amount"><label for="sheet-amount">PKR</label><input id="sheet-amount" type="text" data-money inputmode="decimal" placeholder="0" autocomplete="off" value="${p.kind==='fixed' && left > 0 ? commas(left) : ''}"></div>
       <input class="field" id="sheet-note" type="text" maxlength="60" placeholder="Note (optional)" aria-label="Note" autocomplete="off">
       <button class="main-btn" style="margin-top:16px">Save payment</button>
-      ${p.spent ? '' : '<button type="button" class="plain-btn" style="margin-top:6px" id="sheet-remove">Remove this pocket</button>'}
+      <div class="two-btns"><button type="button" id="sheet-edit">Edit pocket</button><button type="button" class="bad" id="sheet-remove">Delete pocket</button></div>
     </form>${mine.length ? `<h2 style="margin-top:22px">Payments this month</h2><div class="rows">${mine.map(paymentRow).join('')}</div>` : ''}`;
   $('sheet-form').onsubmit = async e => {
     e.preventDefault();
@@ -498,18 +515,20 @@ function openPay(target) {
     toast(`Saved ${pkr(amount)} in ${shortName(target)}`);
     await refresh();
   };
-  if($('sheet-remove')) $('sheet-remove').onclick = () => removePocket(target);
+  $('sheet-edit').onclick = () => openEditPocket(target);
+  $('sheet-remove').onclick = () => removePocket(target);
   showSheet();
 }
 function showSheet() { if(!sheet.open) sheet.showModal(); sheet.scrollTop = 0; }
 
 async function removePocket(target) {
   const name = shortName(target);
-  if(!confirm(`Remove the pocket "${name}"?`)) return;
+  const n = everything.filter(t=>t.current && t.pocket===target).length;
+  if(!await ask(`Delete ${name}?`, n ? `${n === 1 ? 'The payment' : `The ${n} payments`} in it will wait on the Pay tab, so you can choose another pocket.` : 'It has no payments this month.', 'Delete pocket')) return;
   const res = await postJSON('/pockets/remove',{name, house:target.startsWith(HOUSE)});
   if(!res) return;
   sheet.close();
-  toast(res.status === 'ok' ? `Removed ${name}` : 'Not removed. This pocket already has payments.', res.status !== 'ok');
+  toast(res.status === 'ok' ? `Deleted ${name}` : 'This pocket is already gone', res.status !== 'ok');
   await refresh();
 }
 
@@ -586,8 +605,8 @@ function openEdit(id) {
       res=>res.asks_next_time ? `Changed. Next time I will ask you about ${t.merchant}` : 'Changed');
   };
   if($('edit-back')) $('edit-back').onclick = () => sendFromSheet('/transactions/remove',{id, back:true},()=>'Taken out. It is waiting on the Pay tab');
-  $('edit-delete').onclick = () => {
-    if(confirm(`Delete ${pkr(t.amount)}, ${t.merchant}?` + (t.bank ? ' You can still find it in Report, under Not counted.' : ' This cannot be undone.')))
+  $('edit-delete').onclick = async () => {
+    if(await ask(`Delete ${pkr(t.amount)}?`, `${t.merchant}. ` + (t.bank ? 'You can still find it in Report, under Not counted.' : 'This cannot be undone.'), 'Delete payment'))
       sendFromSheet('/transactions/remove',{id},()=>'Deleted');
   };
   chooser('sheet-chooser',{scope:t.pocket.startsWith(HOUSE) ? 'house' : 'mine', target:t.pocket, onChange:check});
@@ -606,9 +625,10 @@ function openNotCounted(id) {
 }
 
 // ---- New pocket ----
-let newForHouse = false, newFrom = null;
+let newForHouse = false, newFrom = null, editing = null;  // editing: the pocket being changed
 function openNewPocket(forHouse, fromChooser) {
-  newForHouse = forHouse; newFrom = fromChooser || null;
+  newForHouse = forHouse; newFrom = fromChooser || null; editing = null;
+  $('new-place-row').hidden = true;
   $('new-title').textContent = forHouse ? 'New house pocket' : 'New pocket';
   $('new-kind-row').hidden = !forHouse;
   $('new-name').value = $('new-budget').value = $('new-error').textContent = '';
@@ -618,18 +638,34 @@ function openNewPocket(forHouse, fromChooser) {
   newDialog.showModal();
 }
 
+function openEditPocket(target) {
+  const p = find(target), inHouse = target.startsWith(HOUSE);
+  openNewPocket(inHouse);
+  editing = target;
+  $('new-title').textContent = 'Edit pocket';
+  $('new-place-row').hidden = false;
+  $('new-place').value = inHouse ? 'house' : 'mine';
+  $('new-name').value = shortName(target);
+  $('new-budget').value = p.budget ? commas(p.budget) : '';
+  $('new-kind').value = p.kind || 'variable';
+  $('new-save').textContent = 'Save changes';
+}
+
 async function saveNewPocket() {
+  if(editing) newForHouse = $('new-place').value === 'house';
   const name = $('new-name').value.trim(), limit = $('new-budget').value;
   if(!name){$('new-error').textContent='Enter a name';return;}
   const button = $('new-save');
   if(button.disabled) return;
   button.disabled = true;
-  const res = await postJSON('/pockets/add',{name, budget:limit === '' ? null : money('new-budget'), house:newForHouse, kind:$('new-kind').value});
+  const res = await postJSON(editing ? '/pockets/edit' : '/pockets/add',{target:editing, name, budget:limit === '' ? null : money('new-budget'), house:newForHouse, kind:$('new-kind').value});
   button.disabled = false;
   if(!res) return;
   if(res.status !== 'ok'){$('new-error').textContent = res.status === 'exists' ? 'You already have a pocket with this name' : 'Enter an amount above zero, or leave it empty';return;}
   newDialog.close();
+  if(editing) sheet.close();
   await refresh();
+  if(editing) { toast(`Changed ${shortName(res.pocket)}`); return; }
   if(newFrom) choose(newFrom, (newForHouse ? HOUSE : '')+res.pocket);
   if(newFrom && choosers[newFrom].amount) { $('sheet-save').click(); return; }
   toast(`Added ${res.pocket}`);
@@ -724,7 +760,7 @@ function renderPayments() {
 }
 
 async function startNewMonth() {
-  if(!confirm('Start a new month? All pockets and House pockets go back to zero. Past payments are kept.')) return;
+  if(!await ask('Start a new month?', 'All pockets and House pockets go back to zero. Past payments are kept.' + (pending.length ? ` ${pending.length} waiting ${pending.length === 1 ? 'payment' : 'payments'} will count in the new month.` : ''), 'Start new month')) return;
   if(!await postJSON('/reset')) return;
   toast('New month started');
   await refresh();
@@ -742,8 +778,8 @@ function switchTab(tab) {
 }
 document.querySelectorAll('nav [data-tab]').forEach(b=>b.onclick=()=>{switchTab(b.dataset.tab);refresh();});
 // A tap outside a panel closes it.
-[sheet,newDialog].forEach(d=>d.addEventListener('click',e=>{if(e.target===d && e.clientY < d.getBoundingClientRect().top) d.close();}));
-[sheet,newDialog].forEach(d=>d.addEventListener('close',()=>{if(d.contains($('toast'))) document.body.append($('toast'));}));
+[sheet,newDialog,$('ask')].forEach(d=>d.addEventListener('click',e=>{if(e.target===d && e.clientY < d.getBoundingClientRect().top) d.close();}));
+[sheet,newDialog,$('ask')].forEach(d=>d.addEventListener('close',()=>{if(d.contains($('toast'))) document.body.append($('toast'));}));
 
 let lastData = '';
 async function refresh() {
@@ -788,11 +824,12 @@ function drawChart(ms) {
   if(dt < .015) return;
   lastFrame = ms;
   const w = field.clientWidth, h = field.clientHeight;
-  if(!model || !w || document.hidden || sheet.open || newDialog.open || scrollY > 480) return;
+  const d = Math.min(devicePixelRatio,2), resized = field.width !== Math.round(w*d) || field.height !== Math.round(h*d);
+  // Behind an open panel it stands still, but it is still redrawn once at a new size.
+  if(!model || !w || document.hidden || (sheet.open || newDialog.open) && !resized || scrollY > 480) return;
   boost *= Math.exp(-dt*1.8);
   if(!calm) clock += dt*(1.7+boost*14);
-  const d = Math.min(devicePixelRatio,2);
-  if(field.width !== Math.round(w*d) || field.height !== Math.round(h*d)) { field.width = Math.round(w*d); field.height = Math.round(h*d); }
+  if(resized) { field.width = Math.round(w*d); field.height = Math.round(h*d); }
   ctx.setTransform(d,0,0,d,0,0);
   ctx.clearRect(0,0,w,h);
   const {spent, daily, left, floor, likely, spread} = model, n = daily.length, BLUE = '#1746D1', RED = '#E5372C', GREEN = '#0B9A55';
