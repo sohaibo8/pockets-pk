@@ -4,3 +4,5 @@ requests
 httpx
 python-multipart
 aiofiles
+psycopg[binary]
+pywebpush
