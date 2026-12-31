@@ -145,7 +145,7 @@ dialog .save-bar{bottom:calc(-16px - var(--safe))}
 
   <section id="tab-pockets" hidden>
     <div class="summary" id="pockets-summary"></div>
-    <h2>Tap a pocket to add a payment</h2>
+    <h2>Tap a pocket to add or edit payments</h2>
     <div class="cards" id="pockets-list"></div>
     <button class="plain-btn" style="margin-top:8px" onclick="startNewMonth()">Start a new month</button>
   </section>
@@ -192,7 +192,7 @@ dialog .save-bar{bottom:calc(-16px - var(--safe))}
 const $ = id => document.getElementById(id);
 const sheet = $('sheet'), newDialog = $('new-pocket');
 const HOUSE = 'House: ';
-let pockets = {}, house = {pockets:{}, items:[], earlier:[]}, pending = [], transactions = [];
+let pockets = {}, house = {pockets:{}, items:[], earlier:[]}, pending = [], transactions = [], everything = [], notCounted = [];
 let filter = 'All', loaded = false;
 
 $('today').textContent = new Date().toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'});
@@ -325,6 +325,7 @@ function showPending() { $('pending').scrollIntoView({behavior:'smooth'}); }
 // ---- Panel: a payment into one pocket ----
 function openPay(target) {
   const p = find(target), left = p.budget === null ? 0 : p.budget - p.spent;
+  const mine = everything.filter(t=>t.current && t.pocket===target).sort((a,b)=>new Date(b.date)-new Date(a.date));
   $('sheet-title').textContent = shortName(target);
   $('sheet-sub').textContent = [pkr(p.spent)+(p.kind==='fixed'?' paid':' spent'), p.budget === null ? '' : 'of '+pkr(p.budget)].join(' ').trim();
   $('sheet-body').innerHTML = `<form id="sheet-form">
@@ -332,7 +333,7 @@ function openPay(target) {
       <input class="field" id="sheet-note" type="text" maxlength="60" placeholder="Note (optional)" aria-label="Note" autocomplete="off">
       <button class="main-btn" style="margin-top:16px">Save payment</button>
       ${p.spent ? '' : '<button type="button" class="plain-btn" style="margin-top:6px" id="sheet-remove">Remove this pocket</button>'}
-    </form>`;
+    </form>${mine.length ? `<h2 style="margin-top:22px">Payments this month</h2><div class="rows">${mine.map(paymentRow).join('')}</div>` : ''}`;
   $('sheet-form').onsubmit = async e => {
     e.preventDefault();
     const amount = parseFloat($('sheet-amount').value), button = e.target.querySelector('.main-btn');
@@ -344,8 +345,9 @@ function openPay(target) {
     await refresh();
   };
   if($('sheet-remove')) $('sheet-remove').onclick = () => removePocket(target);
-  sheet.showModal();
+  showSheet();
 }
+function showSheet() { if(!sheet.open) sheet.showModal(); sheet.scrollTop = 0; }
 
 async function removePocket(target) {
   const name = shortName(target);
@@ -391,8 +393,62 @@ function openPending(id) {
     $('sheet-save').disabled = !target;
     $('sheet-save').textContent = target ? `Save in ${shortName(target)}` : 'Choose a pocket';
   }});
-  sheet.showModal();
-  sheet.scrollTop = 0;
+  showSheet();
+}
+
+// ---- Panel: correct a saved payment ----
+async function sendFromSheet(url, data, message) {
+  const buttons = [...$('sheet-body').querySelectorAll('button')].filter(b=>!b.disabled);
+  buttons.forEach(b=>b.disabled=true);
+  const res = await postJSON(url, data);
+  buttons.forEach(b=>b.disabled=false);
+  if(!res) return;
+  if(res.status === 'invalid'){toast('Not saved. Check the amount and the pocket.',true);return;}
+  sheet.close();
+  if(res.status === 'ok') toast(message(res)); else toast('This payment was already changed',true);
+  await refresh();
+}
+
+function openEdit(id) {
+  const t = everything.find(x=>x.id===id);
+  if(!t) return;
+  $('sheet-title').textContent = 'Edit payment';
+  $('sheet-sub').textContent = `${t.merchant}${t.bank ? ', '+t.bank : ''}, ${day(t.date)}`;
+  $('sheet-body').innerHTML = `<div class="amount"><label for="edit-amount">PKR</label><input id="edit-amount" type="number" inputmode="decimal" step="any" min="0" autocomplete="off" value="${t.amount}"></div>
+    ${t.bank ? '' : `<label class="label" style="margin:0 0 14px">Note<input class="field" id="edit-note" type="text" maxlength="60" autocomplete="off" value="${esc(t.merchant)}"></label>`}
+    <div id="sheet-chooser"></div>
+    <div class="save-bar"><button class="main-btn" id="edit-save"></button></div>
+    ${t.bank && t.current ? '<button class="plain-btn" id="edit-back">Take it out and choose again later</button>' : ''}
+    <button class="plain-btn bad" id="edit-delete">Delete this payment</button>`;
+  const check = () => {
+    const amount = parseFloat($('edit-amount').value), target = choosers['sheet-chooser'].target;
+    $('edit-save').disabled = !(amount > 0 && target);
+    $('edit-save').textContent = !(amount > 0) ? 'Enter an amount' : !target ? 'Choose a pocket' : `Save ${pkr(amount)} in ${shortName(target)}`;
+  };
+  $('edit-amount').oninput = check;
+  $('edit-save').onclick = () => {
+    const target = choosers['sheet-chooser'].target;
+    sendFromSheet('/transactions/edit',{id, target, amount:parseFloat($('edit-amount').value), merchant:$('edit-note') ? $('edit-note').value : ''},
+      res=>res.asks_next_time ? `Changed. Next time I will ask you about ${t.merchant}` : 'Changed');
+  };
+  if($('edit-back')) $('edit-back').onclick = () => sendFromSheet('/transactions/remove',{id, back:true},()=>'Taken out. It is waiting on the Pay tab');
+  $('edit-delete').onclick = () => {
+    if(confirm(`Delete ${pkr(t.amount)}, ${t.merchant}?` + (t.bank ? ' You can still find it in Report, under Not counted.' : ' This cannot be undone.')))
+      sendFromSheet('/transactions/remove',{id},()=>'Deleted');
+  };
+  chooser('sheet-chooser',{scope:t.pocket.startsWith(HOUSE) ? 'house' : 'mine', target:t.pocket, onChange:check});
+  showSheet();
+}
+
+const REASONS = {own:'Moved to your own account', skipped:'Skipped', deleted:'Deleted'};
+function openNotCounted(id) {
+  const t = notCounted.find(x=>x.id===id);
+  if(!t) return;
+  $('sheet-title').textContent = pkr(t.amount);
+  $('sheet-sub').textContent = `${t.merchant}${t.bank ? ', '+t.bank : ''}, ${day(t.date)}`;
+  $('sheet-body').innerHTML = `<p style="margin:6px 0 18px">${REASONS[t.reason]}. It is not counted in any pocket.</p><button class="main-btn" id="count-back">Put it back and choose a pocket</button>`;
+  $('count-back').onclick = () => sendFromSheet('/not-counted/back',{id},()=>'It is waiting on the Pay tab');
+  showSheet();
 }
 
 // ---- New pocket ----
@@ -429,7 +485,10 @@ function renderPockets() {
 
 function paymentRow(t) {
   const name = shortName(t.pocket);
-  return `<div class="row">${icon(name)}<span class="body"><span class="name">${esc(t.merchant)}</span><br><span class="sub">${t.merchant === name ? '' : esc(name)+', '}${day(t.date)}</span></span><span class="end" style="font-size:16px">${pkr(t.amount)}</span></div>`;
+  return `<button type="button" class="row" onclick="openEdit('${t.id}')">${icon(name)}<span class="body"><span class="name">${esc(t.merchant)}</span><br><span class="sub">${t.merchant === name ? '' : esc(name)+', '}${day(t.date)}</span></span><span class="end" style="font-size:16px">${pkr(t.amount)}<br><span class="muted" style="font-size:13px">Edit</span></span></button>`;
+}
+function notCountedRow(t) {
+  return `<button type="button" class="row" onclick="openNotCounted('${t.id}')"><span class="body"><span class="name">${esc(t.merchant)}</span><br><span class="sub">${REASONS[t.reason]}, ${day(t.date)}</span></span><span class="end" style="font-size:16px">${pkr(t.amount)}</span></button>`;
 }
 
 function renderHouse() {
@@ -443,12 +502,13 @@ function renderHouse() {
     (house.earlier.length ? `<h2>Earlier months</h2><div class="rows">${house.earlier.map(paymentRow).join('')}</div>` : '');
 }
 
+const NOT_COUNTED = 'Not counted';
 function renderReport() {
-  const names = ['All','This week','This month',...Object.keys(pockets)];
+  const names = ['All','This week','This month',...Object.keys(pockets),...(notCounted.length ? [NOT_COUNTED] : [])];
   if(!names.includes(filter)) filter = 'All';
   $('filters').innerHTML = names.map(f=>`<button aria-pressed="${f===filter}" data-filter="${esc(f)}" onclick="filter=this.dataset.filter;renderReport()">${esc(f)}</button>`).join('');
   const now = new Date(), weekAgo = new Date(now-7*864e5);
-  const shown = transactions.filter(t=>{
+  const shown = filter === NOT_COUNTED ? notCounted : transactions.filter(t=>{
     const d = new Date(t.date);
     if(filter === 'All') return true;
     if(filter === 'This week') return d >= weekAgo;
@@ -456,7 +516,7 @@ function renderReport() {
     return t.pocket === filter;
   }).sort((a,b)=>new Date(b.date)-new Date(a.date));
   $('report-summary').innerHTML = `<span class="muted">${shown.length === 1 ? '1 payment' : shown.length+' payments'}</span><strong>${pkr(sum(shown,t=>t.amount))}</strong>`;
-  $('report-list').innerHTML = `<div class="rows" style="margin-top:12px">${shown.map(paymentRow).join('') || '<div class="empty">No payments here yet</div>'}</div>`;
+  $('report-list').innerHTML = `<div class="rows" style="margin-top:12px">${shown.map(filter === NOT_COUNTED ? notCountedRow : paymentRow).join('') || '<div class="empty">No payments here yet</div>'}</div>`;
 }
 
 async function startNewMonth() {
@@ -483,15 +543,14 @@ document.querySelectorAll('nav [data-tab]').forEach(b=>b.onclick=()=>{switchTab(
 let lastData = '';
 async function refresh() {
   try {
-    const data = await Promise.all([getJSON('/status'),getJSON('/house'),getJSON('/pending'),getJSON('/transactions')]);
+    const data = await getJSON('/all');
     loaded = true;
     // Redraw only when something changed, so nothing jumps while he is reading.
     const now = JSON.stringify(data);
     if(now === lastData) return;
     lastData = now;
-    [pockets, house, , transactions] = data;
-    pending = data[2].items;
-    transactions = transactions.filter(t=>!t.pocket.startsWith(HOUSE));  // House has its own tab
+    ({pockets, house, pending, transactions:everything, not_counted:notCounted} = data);
+    transactions = everything.filter(t=>!t.pocket.startsWith(HOUSE));  // House has its own tab
     renderChooser('pay-chooser'); renderChooser('sheet-chooser'); renderPending(); renderPockets(); renderHouse(); renderReport();
   } catch(e) { toast(loaded ? 'No connection. Showing the last numbers.' : 'Could not connect. Check your internet and reopen the app.',true); }
 }
