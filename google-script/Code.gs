@@ -10,6 +10,9 @@ const SENDERS = [
   'mcblive@mcb.com.pk',
   'debitcard.alert@mcb.com.pk',
   'e.statement@telenorbank.pk',
+  'ep.notifications@telenorbank.pk',
+  'ep.notifications@easypaisa.com.pk',
+  'digital.banking@hbl.com',
 ];
 const OVERLAP_SECONDS = 15 * 60; // look back a little; the app ignores repeats
 
