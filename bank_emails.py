@@ -93,10 +93,16 @@ def _mcb(sender, subject, text):
         to = _find(r"to Account Number (\d{4})", text)
         name = _find(r"Receiver Name (.+?) For any query", text)
         return _spend(_find(rf"transferred PKR ?{NUM}", text), f"{name} {to}".strip(), "person")
+    if "bill payment successful" in subject:
+        return _spend(_find(rf"successfully paid PKR ?{NUM}", text), _find(r"Biller Name (.+?) Consumer ID", text), "shop")
     return None
 
 
 def _easypaisa(sender, subject, text):
+    if sender.startswith("ep.notifications@"):  # QR and online shop payments
+        if "successfully completed your payment" not in text.lower():
+            return None
+        return _spend(_find(rf"Amount: PKR\.? ?{NUM}", text), _find(r"(?:Merchant|Store) Name: (.+?) Order ID", text), "shop")
     if "transaction successful" not in text.lower():
         return None
     amount = _find(rf"(?:Transfer amount|DETAILS Amount) Rs\. ?{NUM}", text)
@@ -110,6 +116,22 @@ def _easypaisa(sender, subject, text):
     return _spend(amount, f"{person} {bank}".strip(), "person")
 
 
+def _hbl(sender, subject, text):
+    amount = _find(rf"\bAmount {NUM}", text)
+    if "you have successfully sent money" in text.lower():
+        name = _find(r"Beneficiary Account Title (.+?) Beneficiary Bank Name", text)
+        bank = _find(r"Beneficiary Bank Name (.+?) Mobile Number", text)
+        return _spend(amount, name and f"{name} {bank}".strip(), "person")
+    if "successfully conducted a mobile top up" in text.lower():
+        return _spend(amount, _find(r"Company (.+?) Mobile Number", text), "shop")
+    return None
+
+
+# Money left the account, in an email type not known above. Better to ask than to stay silent.
+MONEY_OUT = re.compile(
+    r"(has|have) been debited|is debited|(were|was|been) withdrawn"
+    r"|successfully (paid|transferred|sent|completed your payment|conducted a)", re.I)
+
 BANKS = {
     "no-reply@meezanbank.com": ("Meezan", _meezan),
     "alerts.pk@sc.com": ("Standard Chartered", _standard_chartered),
@@ -118,6 +140,9 @@ BANKS = {
     "mcblive@mcb.com.pk": ("MCB", _mcb),
     "debitcard.alert@mcb.com.pk": ("MCB", _mcb),
     "e.statement@telenorbank.pk": ("Easypaisa", _easypaisa),
+    "ep.notifications@telenorbank.pk": ("Easypaisa", _easypaisa),
+    "ep.notifications@easypaisa.com.pk": ("Easypaisa", _easypaisa),
+    "digital.banking@hbl.com": ("HBL", _hbl),
 }
 
 
@@ -127,5 +152,8 @@ def read_email(sender, subject, body):
     if address not in BANKS:
         return None
     bank, reader = BANKS[address]
-    result = reader(address, subject.lower(), to_text(body))
+    text = to_text(body)
+    result = reader(address, subject.lower(), text)
+    if result is None and MONEY_OUT.search(text) and re.search(r"\b(PKR|Rs|Amount)\W{0,3}\d", text, re.I):
+        result = {"kind": "unreadable"}
     return result and {"bank": bank, **result}

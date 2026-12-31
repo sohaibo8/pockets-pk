@@ -214,8 +214,15 @@ async def receive_sms(request: Request, background: BackgroundTasks):
     background.add_task(notify_pending, amount, merchant)
     return JSONResponse({"status": "ok", "amount": amount, "merchant": merchant})
 
-def notify_pending(amount, merchant):
-    push.notify(f"PKR {amount:,.0f} spent", f"{merchant}. Tap to choose a pocket.")
+def notify_pending(amount, merchant, item_id=""):
+    push.notify(f"PKR {amount:,.0f} spent", f"{merchant}. Tap to choose a pocket.", item_id)
+
+def notify_filed(amount, merchant, target, item_id):
+    """A payment filed by itself still gets a notification, so nothing leaves an account unseen."""
+    if target == OWN_TRANSFER:
+        push.notify(f"PKR {amount:,.0f} moved", f"{merchant}. Your own transfer, not counted.")
+    else:
+        push.notify(f"PKR {amount:,.0f} spent", f"{merchant}. Saved in {target.removeprefix(HOUSE_PREFIX)}.", item_id)
 
 def record_sms(amount, merchant):
     with open_store() as store:
@@ -257,10 +264,14 @@ def receive_email(background: BackgroundTasks, body: dict = Body(...)):
                                 "The app could not read a transaction. Please add it by hand.")
             return {"status": "unreadable"}
         target = record_transaction(store, t["amount"], t["merchant"], date, t["bank"], t["payee"])
+        saved = store.get("log" if target else "pending", [])  # the payment just added is the last one
+        item_id = saved[-1]["id"] if saved else ""
     if target:
+        if not body.get("quiet"):
+            background.add_task(notify_filed, t["amount"], t["merchant"], target, item_id)
         return {"status": "auto_assigned", "pocket": target}
     if not body.get("quiet"):
-        background.add_task(notify_pending, t["amount"], t["merchant"])
+        background.add_task(notify_pending, t["amount"], t["merchant"], item_id)
     return {"status": "pending"}
 
 @app.get("/pending")

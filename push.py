@@ -64,8 +64,8 @@ def add_device(sub):
     return is_new
 
 
-def notify(title, body):
-    """Send to every registered phone. A failure here never affects the saved money data."""
+def notify(title, body, item_id=""):
+    """Send to every registered phone. Tapping it opens the payment with this id. A failure here never affects the saved money data."""
     try:
         with open_store() as store:
             devices = store.get("push_devices", [])
@@ -75,7 +75,7 @@ def notify(title, body):
             try:
                 webpush(
                     device,
-                    json.dumps({"title": title, "body": body}),
+                    json.dumps({"title": title, "body": body, "id": item_id}),
                     vapid_private_key=private,
                     vapid_claims={"sub": CONTACT},
                     ttl=24 * 3600,  # keep trying for a day if the phone is offline
