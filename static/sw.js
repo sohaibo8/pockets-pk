@@ -1,4 +1,4 @@
-const CACHE = 'pockets-pk-v4';
+const CACHE = 'pockets-pk-v5';
 
 self.addEventListener('install', e => {
   self.skipWaiting();
