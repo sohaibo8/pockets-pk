@@ -262,7 +262,8 @@ const HOUSE = 'House: ';
 let pockets = {}, house = {pockets:{}, items:[], earlier:[]}, pending = [], transactions = [], everything = [], notCounted = [];
 let filter = 'All', loaded = false;
 
-$('today').textContent = new Date().toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'});
+const todayText = () => new Date().toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'});
+$('today').textContent = todayText();
 
 function esc(s){return String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');}
 function pkr(n){return 'PKR '+Number(n).toLocaleString('en-US',{maximumFractionDigits:0});}
@@ -285,11 +286,14 @@ function day(d){return new Date(d).toLocaleDateString('en-GB',{day:'numeric',mon
 function sum(list, get){return list.reduce((s,x)=>s+get(x),0);}
 async function getJSON(url){const res=await fetch(url);if(!res.ok)throw new Error(url+' '+res.status);return res.json();}
 async function postJSON(url,data){
+  // The server may be waking up, so never leave a tap without an answer.
+  const waiting = setInterval(()=>toast('Saving…'),1500);
   try{
     const res=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data||{})});
     if(!res.ok)throw new Error(url+' '+res.status);
     return await res.json();
   }catch(e){toast('Not saved. Check your connection and try again.',true);return null;}
+  finally{clearInterval(waiting);}
 }
 // Our own question panel: some browsers never show the built-in one.
 function ask(title, text, yes) {
@@ -781,19 +785,37 @@ document.querySelectorAll('nav [data-tab]').forEach(b=>b.onclick=()=>{switchTab(
 [sheet,newDialog,$('ask')].forEach(d=>d.addEventListener('click',e=>{if(e.target===d && e.clientY < d.getBoundingClientRect().top) d.close();}));
 [sheet,newDialog,$('ask')].forEach(d=>d.addEventListener('close',()=>{if(d.contains($('toast'))) document.body.append($('toast'));}));
 
-let lastData = '';
+let lastData = '', asked = 0, shown = 0;
 async function refresh() {
+  const turn = ++asked;
   try {
     const data = await getJSON('/all');
-    loaded = true;
-    // Redraw only when something changed, so nothing jumps while he is reading.
-    const now = JSON.stringify(data);
-    if(now === lastData) return;
-    lastData = now;
-    ({pockets, house, pending, transactions:everything, not_counted:notCounted} = data);
-    transactions = everything.filter(t=>!t.pocket.startsWith(HOUSE));  // House has its own tab
-    renderChooser('pay-chooser'); renderChooser('sheet-chooser'); renderPending(); renderPockets(); renderHouse(); renderReport(); placeChart();
+    if(turn < shown) return;  // a newer answer is already on the screen
+    shown = turn;
+    $('today').textContent = todayText();
+    show(data);
+    try { localStorage.setItem(SAVED, lastData); } catch(e) {}
   } catch(e) { toast(loaded ? 'No connection. Showing the last numbers.' : 'Could not connect. Check your internet and reopen the app.',true); }
+}
+// The last numbers are kept on this phone, so the app opens at once and then updates itself.
+const SAVED = 'pockets-last';
+function showSaved() {
+  try {
+    const text = localStorage.getItem(SAVED);
+    if(!text) return;
+    show(JSON.parse(text));
+    $('today').textContent = 'Updating…';
+  } catch(e) { lastData = ''; }
+}
+function show(data) {
+  loaded = true;
+  // Redraw only when something changed, so nothing jumps while he is reading.
+  const now = JSON.stringify(data);
+  if(now === lastData) return;
+  lastData = now;
+  ({pockets, house, pending, transactions:everything, not_counted:notCounted} = data);
+  transactions = everything.filter(t=>!t.pocket.startsWith(HOUSE));  // House has its own tab
+  renderChooser('pay-chooser'); renderChooser('sheet-chooser'); renderPending(); renderPockets(); renderHouse(); renderReport(); placeChart();
 }
 
 // ---- Small balls that move like a market chart ----
@@ -928,6 +950,7 @@ async function init() {
   if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(()=>{});
   chooser('pay-chooser',{onChange:renderSave});
   switchTab('home');
+  showSaved();
   await refresh();
   const tapped = new URLSearchParams(location.search).get('pay');
   if(tapped) { history.replaceState(null,'','/'); openFromNotification(tapped); }

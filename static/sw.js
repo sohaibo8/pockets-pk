@@ -1,4 +1,4 @@
-const CACHE = 'pockets-pk-v3';
+const CACHE = 'pockets-pk-v4';
 
 self.addEventListener('install', e => {
   self.skipWaiting();
@@ -18,20 +18,24 @@ self.addEventListener('activate', e => {
   })());
 });
 
-// Always load the newest app. The saved copy is only for when there is no connection.
+// Load the newest app, but when the server is asleep or there is no connection, open the saved copy.
+const PATIENCE = 1500;  // milliseconds
 self.addEventListener('fetch', e => {
   if (e.request.mode !== 'navigate') return;
   e.respondWith((async () => {
-    try {
-      const res = await fetch(e.request);
-      if (res.ok && new URL(e.request.url).pathname === '/') {
-        const copy = res.clone();
-        e.waitUntil(caches.open(CACHE).then(c => c.put('/', copy)));
-      }
+    const isApp = new URL(e.request.url).pathname === '/';
+    const newest = fetch(e.request).then(async res => {
+      if (!isApp) return res;
+      // Render can answer with its own "waking up" page. Never keep or show that one.
+      if (!res.ok || !(await res.clone().text()).includes('<title>Pockets PK</title>')) throw new Error('not the app');
+      await (await caches.open(CACHE)).put('/', res.clone());
       return res;
-    } catch (err) {
-      return (await caches.match('/')) || Response.error();
-    }
+    });
+    e.waitUntil(newest.catch(() => {}));
+    const saved = isApp && await caches.match('/');
+    if (!saved) return newest.catch(() => fetch(e.request));
+    const late = new Promise(done => setTimeout(done, PATIENCE, saved));
+    return Promise.race([newest.catch(() => saved), late]);
   })());
 });
 

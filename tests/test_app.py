@@ -29,6 +29,7 @@ def app(tmp_path, monkeypatch):
         with psycopg.connect(DB) as conn:
             conn.execute("DROP TABLE IF EXISTS pockets_store")
         monkeypatch.setattr(storage, "_table_ready", False)
+        storage._close()
     return TestClient(main.app)
 
 
@@ -129,6 +130,7 @@ def test_bad_pocket_loses_nothing(app):
 
 
 def test_database_down_gives_an_error_not_zeros(monkeypatch):
+    storage._close()
     monkeypatch.setattr(storage, "DATABASE_URL", "postgresql://x@127.0.0.1:1/x")
     app = TestClient(main.app, raise_server_exceptions=False)
     assert app.get("/status").status_code == 500
@@ -145,7 +147,7 @@ def test_phone_receives_readable_notification(app, monkeypatch):
     def fake_post(url, data=None, headers=None, **kw):
         assert headers["ttl"] == "86400" and "vapid" in headers["Authorization"]
         got.append(json.loads(http_ece.decrypt(data, private_key=phone, auth_secret=auth)))
-        return types.SimpleNamespace(status_code=reply["code"], reason="", text="")
+        return types.SimpleNamespace(status_code=reply["code"], reason="", text="", headers={})
 
     monkeypatch.setattr("pywebpush.requests.post", fake_post)
     key = app.get("/push/key").json()["key"]
@@ -383,3 +385,34 @@ def test_deleting_a_pocket_sends_its_payments_back_to_waiting(app):
     assert [(t["merchant"], t["current"]) for t in app.get("/all").json()["transactions"]] == [("OLD", False), ("GIFT", True)]
     assert spent(app) == {"Wife": 7}
     assert buy(app, "10.00", "COURT")["status"] == "ok"  # asks again
+
+
+def test_looking_never_saves_and_a_failed_change_is_undone(app):
+    app.post("/pay", json={"amount": 100, "merchant": "A", "target": "Petrol"})
+    with storage.read_store() as store:
+        store.set("pockets", {})
+    with pytest.raises(RuntimeError):
+        with storage.open_store() as store:
+            store.set("pockets", {})
+            raise RuntimeError
+    assert spent(app) == {"Petrol": 100}
+
+
+@pytest.mark.skipif(not DB, reason="needs TEST_DATABASE_URL")
+def test_a_dropped_database_connection_is_replaced(app):
+    import psycopg
+    app.post("/pay", json={"amount": 100, "merchant": "A", "target": "Petrol"})
+    kept = storage._conn
+    for path in ("/all", "/pay"):
+        with psycopg.connect(DB, autocommit=True) as other:
+            other.execute("SELECT pg_terminate_backend(%s)", (storage._conn.info.backend_pid,))
+        if path == "/all":
+            assert app.get("/all").json()["pockets"]["Petrol"]["spent"] == 100
+        else:
+            app.post("/pay", json={"amount": 50, "merchant": "B 100% 'x'", "target": "Petrol"})
+    assert storage._conn is not kept
+    assert spent(app) == {"Petrol": 150}
+    app.get("/all")
+    used = storage._conn
+    app.get("/all")
+    assert storage._conn is used  # the same connection, not a new one each time

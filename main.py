@@ -5,14 +5,21 @@ from starlette.concurrency import run_in_threadpool
 import copy
 import re
 import json
+import threading
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 import push
 from bank_emails import read_email
-from storage import is_permanent, open_store
+from storage import is_permanent, open_store, read_store, warm_up
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(_):
+    threading.Thread(target=warm_up, daemon=True).start()
+    yield
+
+app = FastAPI(lifespan=lifespan)
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
@@ -552,15 +559,22 @@ def get_house():
 @app.get("/all")
 def get_all():
     """Everything the app shows, in one go: each separate request costs a trip to the database."""
-    with open_store() as store:
-        start = store.get("month_log_start", 0)
-        return {
-            "pockets": load_pockets(store),
-            "house": house_view(store),
-            "pending": store.get("pending", []),
-            "transactions": [{**t, "current": i >= start} for i, t in enumerate(load_log(store))],
-            "not_counted": newest_first(store.get("not_counted", [])),
-        }
+    with read_store() as store:
+        view = all_view(store)
+        if not store.changes:
+            return view
+    with open_store() as store:  # old payments just got their ids, and those must be saved
+        return all_view(store)
+
+def all_view(store):
+    start = store.get("month_log_start", 0)
+    return {
+        "pockets": load_pockets(store),
+        "house": house_view(store),
+        "pending": store.get("pending", []),
+        "transactions": [{**t, "current": i >= start} for i, t in enumerate(load_log(store))],
+        "not_counted": newest_first(store.get("not_counted", [])),
+    }
 
 @app.post("/reset")
 def reset_pockets():
