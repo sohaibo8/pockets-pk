@@ -45,47 +45,50 @@ def spent(app):
     return {k: v["spent"] for k, v in app.get("/status").json().items() if v["spent"]}
 
 
-def assign(app, target, item=None, remember=""):
-    return app.post("/assign", json={"id": item and item["id"], "target": target, "remember": remember}).json()
+def assign(app, target, item=None, **extra):
+    return app.post("/assign", json={"id": item and item["id"], "target": target, **extra}).json()
 
 
 def test_two_transactions_both_wait_and_go_to_the_right_pocket(app):
     buy(app, "1,000.00", "SHOP A")
     buy(app, "250.00", "SHOP B")
     a, b = items(app)
-    assign(app, "Petrol", b, remember="always")
-    assign(app, "Petrol", b, remember="always")  # double tap counts once
+    assign(app, "Petrol", b)
+    assign(app, "Petrol", b)  # double tap counts once
     assert spent(app) == {"Petrol": 250}
     assert [t["merchant"] for t in items(app)] == ["SHOP A"]
-    assert buy(app, "50.00", "Shop  b")["pocket"] == "Petrol"
-    app.post("/change", json={"pocket": 1})
-    assert spent(app) == {"Groceries & Misc": 50, "Petrol": 250}
 
 
-def test_only_remembered_when_asked_and_never_for_unknown(app):
-    buy(app, "10.00", "A")
-    assign(app, "Petrol")
-    buy(app, "10.00", "A")
-    assert len(items(app)) == 1
-    assign(app, "Petrol")
+def test_nothing_is_ever_filed_by_itself(app):
+    with storage.open_store() as store:  # choices an older version remembered
+        store.set("merchants", {"SHOP A": "Petrol", "PUMP": "Petrol"})
     for _ in range(2):
-        app.post("/sms", params={"sms": "PKR 100.00 something else"})
-        assert len(items(app)) == 1
-        assign(app, "Petrol", remember="always")
+        buy(app, "10.00", "SHOP A")
+    assert email(app, "m1") == "pending"
+    a = items(app)[0]
+    assert assign(app, "Padel", a, remember="always")["status"] == "ok"  # an old open page may still send this
+    assert spent(app) == {"Padel": 10} and len(items(app)) == 2
+    buy(app, "10.00", "SHOP A")
+    assert len(items(app)) == 3
+
+
+def test_own_note_on_a_bank_payment(app):
+    email(app, "m1")
+    assign(app, "Ami", items(app)[0], merchant=" Dentist ")
+    [t] = app.get("/transactions").json()
+    assert (t["merchant"], t["amount"], t["bank"], t["pocket"]) == ("Dentist", 1500, "MCB", "Ami")
+    assert items(app) == [] and email(app, "m1") == "duplicate"
 
 
 def test_house_and_own_transfer_do_not_touch_pockets(app):
     app.post("/pockets/add", json={"name": "Repairs", "house": True})
     for shop, target in (("BUILDER", "House: Repairs"), ("MY OTHER BANK", "Own transfer")):
         buy(app, "500.00", shop)
-        buy(app, "300.00", shop)
-        assign(app, target, remember="always")  # files both waiting items
-        assert items(app) == []
-        buy(app, "200.00", shop)
+        assign(app, target)
         assert items(app) == []
     assert spent(app) == {}
     log = app.get("/transactions").json()
-    assert [(t["pocket"], t["amount"]) for t in log] == [("House: Repairs", n) for n in (500, 300, 200)]
+    assert [(t["pocket"], t["amount"]) for t in log] == [("House: Repairs", 500)]
 
 
 def email(app, message_id, **extra):
@@ -125,7 +128,7 @@ def test_reset_clears_spending_and_keeps_waiting_items(app):
 
 def test_bad_pocket_loses_nothing(app):
     buy(app, "10.00", "A")
-    assert assign(app, "No such pocket", remember="always") == {"status": "invalid"}
+    assert assign(app, "No such pocket") == {"status": "invalid"}
     assert len(items(app)) == 1
 
 
@@ -172,28 +175,6 @@ def test_only_real_push_services_accepted(app):
         assert app.post("/push/subscribe", json={"endpoint": url, "keys": keys}).status_code == 400
 
 
-def test_jazzcash_top_up_and_savings_are_filed_once_remembered(app):
-    meezan = {"sender": "no-reply@meezanbank.com", "subject": "Debit Transaction Alert",
-              "body": "PKR 5,000.00 sent from your account Beneficiary Account : MY NAME JAZZ-xxxCASH Branch : X"}
-    sc = {"sender": "alerts.pk@sc.com", "subject": "Standard Chartered: Transaction Alert",
-          "body": "A transaction of PKR 7,000.00 has been completed on Acc. Number 00-00 to ****1111 on 26/12/26"}
-    for n, (mail, target) in enumerate(((meezan, "Padel"), (sc, "Emergency savings"))):
-        assert email(app, f"first{n}", **mail) == "pending"
-        assign(app, target, remember="always")
-        assert email(app, f"second{n}", **mail) == "auto_assigned"
-    assert spent(app) == {"Padel": 10000, "Emergency savings": 14000}
-
-
-def test_remember_only_for_one_amount(app):
-    buy(app, "8,000.00", "WALLET")
-    buy(app, "10,000.00", "WALLET")
-    assign(app, "Subscriptions", items(app)[0], remember="amount")
-    assert [t["amount"] for t in items(app)] == [10000]
-    assert buy(app, "8,000.00", "WALLET")["pocket"] == "Subscriptions"
-    buy(app, "7,000.00", "WALLET")
-    assert [t["amount"] for t in items(app)] == [10000, 7000]
-
-
 def test_payment_typed_in_goes_straight_to_the_pocket(app):
     def pay(**body): return app.post("/pay", json=body).json()["status"]
     assert pay(amount=700, merchant="Fuel", target="Petrol") == "ok"
@@ -214,15 +195,11 @@ def test_new_pocket_works_like_the_others_and_survives_a_new_month(app):
     assert add(name="petrol") == add(name="house") == "exists"
     assert add(name=" ") == add(name="X", budget=-1) == "invalid"
     buy(app, "300.00", "SCHOOL")
-    assign(app, "Kid's school", remember="always")
+    assign(app, "Kid's school")
     assert remove("Open") == "ok"
     app.post("/reset")
     assert app.get("/status").json()["Kid's school"] == {"budget": 5000, "spent": 0}
-    assert buy(app, "300.00", "SCHOOL")["pocket"] == "Kid's school"
-    app.post("/reset")
     assert remove("Kid's school") == "ok"
-    assert buy(app, "300.00", "SCHOOL")["status"] == "ok"
-    assert len(items(app)) == 1  # its pocket is gone, so the app asks again
 
 
 def house_spent(app): return {n: p["spent"] for n, p in app.get("/house").json()["pockets"].items() if p["spent"]}
@@ -269,15 +246,13 @@ def saved(app):
 def test_fix_a_payment_saved_in_the_wrong_pocket(app):
     app.post("/pockets/add", json={"name": "Fuel", "house": True})
     buy(app, "300.10", "SHOP A")
-    assign(app, "Padel", items(app)[0], remember="always")
+    assign(app, "Padel", items(app)[0])
     app.post("/pay", json={"amount": 50, "merchant": "Lunch", "target": "Padel"})
     a, b = saved(app)
     res = app.post("/transactions/edit", json={"id": a["id"], "target": "House: Fuel", "amount": 200}).json()
-    assert res == {"status": "ok", "asks_next_time": True}
+    assert res == {"status": "ok"}
     assert spent(app) == {"Padel": 50}
     assert app.get("/house").json()["pockets"]["Fuel"]["spent"] == 200
-    buy(app, "10.00", "SHOP A")  # the wrong choice is no longer remembered
-    assert len(items(app)) == 1
     before = saved(app)
     for bad in ({"target": "Nope"}, {"target": "Own transfer"}, {"amount": 0}, {"amount": "x"}):
         assert app.post("/transactions/edit", json={"id": b["id"], **bad}).json() == {"status": "invalid"}
@@ -303,15 +278,13 @@ def test_take_payments_back_out_and_undo_skips(app):
     assign(app, "Wife", someone)
     app.post("/transactions/remove", json={"id": saved(app)[0]["id"]})
     app.post("/skip", json={"id": later["id"]})
-    assign(app, "Own transfer", mine, remember="always")
+    assign(app, "Own transfer", mine)
     kept = app.get("/all").json()["not_counted"]
-    assert [(k["merchant"], k["reason"]) for k in kept] == [("MINE", "own"), ("LATER", "skipped"), ("SOMEONE", "deleted")]
+    assert [(k["merchant"], k["reason"]) for k in kept] == [("MINE", "own"), ("LATER", "deleted"), ("SOMEONE", "deleted")]
     for k in kept:
         assert app.post("/not-counted/back", json={"id": k["id"]}).json() == {"status": "ok"}
     assert app.post("/not-counted/back", json={"id": kept[0]["id"]}).json() == {"status": "not_found"}
     assert len(items(app)) == 3 and app.get("/all").json()["not_counted"] == []
-    buy(app, "80.00", "MINE")
-    assert len(items(app)) == 4  # asks again
 
 
 def test_fixing_an_earlier_month_leaves_this_month_alone(app):
@@ -333,32 +306,26 @@ def test_every_payment_out_gives_one_notification(app, monkeypatch):
     monkeypatch.setattr(push, "notify", lambda title, body, item_id="": got.append((title, body)) or ids.append(item_id))
     pay = {"sender": "mcblive@mcb.com.pk", "subject": "MCB Live - Bill Payment Successful",
            "body": "You have successfully paid PKR3,000.00 from X. Biller Name A TELCO Consumer ID *1"}
-    for n, (target, line) in enumerate((("Padel", "Saved in Padel."), (main.OWN_TRANSFER, "Your own transfer, not counted."))):
-        mail = {**pay, "body": pay["body"].replace("A TELCO", f"TELCO {n}")}
-        assert email(app, f"a{n}", **mail) == "pending"
-        assert got.pop() == ("PKR 3,000 spent", f"TELCO {n}. Tap to choose a pocket.")
+    for n in range(2):
+        assert email(app, f"a{n}", **pay) == "pending"
+        assert got.pop() == ("PKR 3,000 spent", "A TELCO. Tap to choose a pocket.")
         assert ids[-1] == items(app)[-1]["id"]  # tapping it opens this payment
-        assign(app, target, remember="always")
-        assert email(app, f"b{n}", **mail) == "auto_assigned"
-        assert got.pop()[1] == f"TELCO {n}. {line}"
-        assert email(app, f"b{n}", **mail) == "duplicate"
-        assert email(app, f"c{n}", **mail, quiet=True) == "auto_assigned"
+    assert email(app, "a0", **pay) == "duplicate"
+    assert email(app, "c", **pay, quiet=True) == "pending"
     assert email(app, "d", sender="no-reply@meezanbank.com", subject="Credit Transaction Alert") == "income"
     assert got == []
 
 
-def test_edit_a_pocket_keeps_its_payments_and_remembered_shops(app):
+def test_edit_a_pocket_keeps_its_payments(app):
     def change(target, **body): return app.post("/pockets/edit", json={"target": target, **body}).json()["status"]
     buy(app, "300.00", "PUMP")
-    assign(app, "Petrol", remember="always")
+    assign(app, "Petrol")
     order = list(app.get("/status").json())
     assert change("Petrol", name="Car fuel", budget=900) == "ok"
     pockets = app.get("/status").json()
     assert pockets["Car fuel"] == {"budget": 900, "spent": 300}
     assert list(pockets) == ["Car fuel" if n == "Petrol" else n for n in order]
     assert app.get("/transactions").json()[0]["pocket"] == "Car fuel"
-    assert buy(app, "50.00", "PUMP")["pocket"] == "Car fuel"
-    assert email(app, "m9") == "auto_assigned"  # PUMP, from MCB
     assert email(app, "m10", body="Transaction Channel: ATM Transaction Amount: 1,500.00") == "pending"
     assert items(app)[-1]["suggested"] == "Car fuel"
     assert change("Car fuel", name="car FUEL") == "ok"  # only the capitals, and no limit any more
@@ -376,7 +343,7 @@ def test_deleting_a_pocket_sends_its_payments_back_to_waiting(app):
     app.post("/pay", json={"amount": 5, "merchant": "OLD", "target": "Padel"})
     app.post("/reset")
     buy(app, "300.00", "COURT")
-    assign(app, "Padel", remember="always")
+    assign(app, "Padel")
     app.post("/pay", json={"amount": 20, "merchant": "BALLS", "target": "Padel"})
     app.post("/pay", json={"amount": 7, "merchant": "GIFT", "target": "Wife"})
     assert app.post("/pockets/remove", json={"name": "Padel"}).json() == {"status": "ok", "back": 2}
@@ -384,7 +351,6 @@ def test_deleting_a_pocket_sends_its_payments_back_to_waiting(app):
     assert [(t["merchant"], t["amount"]) for t in items(app)] == [("COURT", 300), ("BALLS", 20)]
     assert [(t["merchant"], t["current"]) for t in app.get("/all").json()["transactions"]] == [("OLD", False), ("GIFT", True)]
     assert spent(app) == {"Wife": 7}
-    assert buy(app, "10.00", "COURT")["status"] == "ok"  # asks again
 
 
 def test_looking_never_saves_and_a_failed_change_is_undone(app):

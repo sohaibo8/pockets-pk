@@ -114,6 +114,10 @@ input::placeholder{color:#70778A}
 .row{display:flex;align-items:center;gap:12px;width:100%;min-height:62px;padding:11px 14px;text-align:left}
 button.row:active{background:var(--raised)}
 .row .icon{align-self:center}
+.wait{display:flex}.wait .row{flex:1;min-width:0;padding-right:4px}
+.trash{flex:none;width:48px;display:grid;place-items:center;color:var(--muted)}
+.trash svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.trash:active{color:var(--bad)}
 .body{flex:1;min-width:0}
 .name{font-weight:600;line-height:1.25;overflow-wrap:anywhere}
 .sub{font-size:14px;color:var(--muted)}
@@ -250,8 +254,8 @@ dialog .save-bar{bottom:calc(-16px - var(--safe))}
 </dialog>
 <dialog id="ask" aria-labelledby="ask-title">
   <h2 id="ask-title"></h2><p id="ask-text" style="margin:8px 0 18px;line-height:1.45"></p>
-  <button class="main-btn" id="ask-yes" style="background:var(--bad)"></button>
-  <button class="plain-btn" style="margin-top:6px" onclick="$('ask').close()">Cancel</button>
+  <button class="main-btn" id="ask-yes"></button>
+  <button class="plain-btn" style="margin-top:6px" id="ask-no"></button>
 </dialog>
 <div id="toast" role="status"></div>
 
@@ -296,12 +300,16 @@ async function postJSON(url,data){
   finally{clearInterval(waiting);}
 }
 // Our own question panel: some browsers never show the built-in one.
-function ask(title, text, yes) {
+// With a second answer it gives 'yes', 'no', or '' when he closes it. Otherwise true or false.
+function ask(title, text, yes, no) {
   $('ask-title').textContent = title; $('ask-text').textContent = text; $('ask-yes').textContent = yes;
   $('ask').returnValue = '';
+  $('ask-yes').style.background = no ? '' : 'var(--bad)';
+  $('ask-no').textContent = no || 'Cancel';
   $('ask-yes').onclick = () => $('ask').close('yes');
+  $('ask-no').onclick = () => $('ask').close(no ? 'no' : '');
   $('ask').showModal();
-  return new Promise(done => { $('ask').onclose = () => done($('ask').returnValue === 'yes'); });
+  return new Promise(done => { $('ask').onclose = () => done(no ? $('ask').returnValue : $('ask').returnValue === 'yes'); });
 }
 let toastTimer;
 function toast(text, bad) {
@@ -440,11 +448,18 @@ function renderSave() {
   $('pay-btn').textContent = !(amount > 0) ? 'Enter an amount' : !target ? 'Choose a pocket' : `Save ${pkr(amount)} in ${shortName(target)}`;
 }
 
+// Days between a bank payment and one he typed in. The same amount within a week may be the same payment.
+const near = (bank, typed) => { const days = (new Date(typed)-new Date(bank))/(24*HOUR); return days > -1 && days < 7; };
 async function pay(button, amount, note, target) {
   button.disabled = true;  // a double tap must not count twice
-  const res = await postJSON('/pay',{amount, merchant:note.trim() || shortName(target), target});
+  const twin = pending.filter(t=>t.bank && t.amount === amount && near(t.date, new Date())).pop();
+  const same = twin ? await ask('Is this the same payment?', `Your bank sent ${pkr(amount)}, ${twin.merchant}, ${twin.bank}, ${day(twin.date)}. If it is the same, it leaves the waiting list and counts once.`, 'Yes, same payment', 'No, a different one') : 'no';
+  const res = same === 'yes' ? await postJSON('/assign',{id:twin.id, target, merchant:note.trim()})
+    : same === 'no' ? await postJSON('/pay',{amount, merchant:note.trim() || shortName(target), target}) : null;
   button.disabled = false;
   if(!res) return false;
+  if(same === 'yes' && res.status !== 'invalid') dropPending(twin.id);
+  if(res.status === 'no_pending'){toast('This bank payment was already sorted',true);refresh();return false;}
   if(res.status !== 'ok'){toast('Not saved. Check the amount and the pocket.',true);return false;}
   return true;
 }
@@ -478,16 +493,29 @@ function openChoose() {
   showSheet();
 }
 
+// Off the list at once, without waiting for the next answer from the server.
+function dropPending(id) { pending = pending.filter(t=>t.id!==id); shown = ++asked; renderPending(); }
+async function deletePending(id) {
+  const t = pending.find(x=>x.id===id);
+  if(!t || !await ask(`Delete ${pkr(t.amount)}?`, `${t.merchant}. It will not count in any pocket. You can still find it in Report, under Not counted.`, 'Delete payment')) return;
+  if(!await postJSON('/skip',{id})) return;
+  dropPending(id);
+  sheet.close();
+  toast('Deleted');
+  await refresh();
+}
+const TRASH = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg>';
 function renderPending() {
   const n = pending.length;
   $('badge').hidden = $('waiting').hidden = !n;
   $('badge').textContent = n;
   $('waiting').innerHTML = `<span>${n === 1 ? '1 bank payment needs a pocket' : n+' bank payments need a pocket'}</span><span>Show</span>`;
   $('pending').innerHTML = n ? '<h2>From your banks</h2><div class="rows">' + pending.map(t=>
-    `<button class="row" onclick="openPending('${t.id}')"><span class="body"><span class="name">${esc(t.merchant)}</span><br><span class="sub">${t.bank?esc(t.bank)+', ':''}${day(t.date)}</span></span>
-     <span class="end"><span style="font-size:16px">${pkr(t.amount)}</span><br><span class="warn">Choose pocket</span></span></button>`).join('') + '</div>' : '';
+    `<div class="wait"><button class="row" onclick="openPending('${t.id}')"><span class="body"><span class="name">${esc(t.merchant)}</span><br><span class="sub">${t.bank?esc(t.bank)+', ':''}${day(t.date)}</span></span>
+     <span class="end"><span style="font-size:16px">${pkr(t.amount)}</span><br><span class="warn">Choose pocket</span></span></button>
+     <button class="trash" aria-label="Delete ${esc(t.merchant)}, ${pkr(t.amount)}" onclick="deletePending('${t.id}')">${TRASH}</button></div>`).join('') + '</div>' : '';
 }
-// A tapped notification opens its payment: to choose a pocket, or to correct one that was filed by itself.
+// A tapped notification opens its payment: to choose a pocket, or to correct it when it is already in one.
 function openFromNotification(id) {
   switchTab('home');
   if(newDialog.open) newDialog.close();
@@ -542,15 +570,11 @@ function openPending(id) {
   if(!t) return;
   $('sheet-title').textContent = pkr(t.amount);
   $('sheet-sub').textContent = `${t.merchant}${t.bank ? ', '+t.bank : ''}, ${day(t.date)}`;
-  $('sheet-body').innerHTML = `<div id="sheet-chooser"></div>
-    ${t.can_remember?`<label class="label">Next time<select class="field" id="sheet-remember">
-      <option value="">Ask me again</option>
-      <option value="always" ${t.payee==='shop'?'selected':''}>Always do this for ${esc(t.merchant)}</option>
-      <option value="amount">Only when it is ${pkr(t.amount)}</option></select></label>`:''}
+  const typed = everything.find(x=>!x.bank && x.current && x.amount === t.amount && near(t.date, x.date));
+  $('sheet-body').innerHTML = `${typed ? `<p class="sub" style="margin:0 0 14px">You typed in ${pkr(typed.amount)} on ${day(typed.date)}, in ${esc(shortName(typed.pocket))}. If it is the same payment, delete this one.</p>` : ''}<div id="sheet-chooser"></div>
     <div class="save-bar"><button class="main-btn" id="sheet-save"></button></div>
     <button class="plain-btn" id="sheet-own">I moved it to my own account</button>
-    <button class="plain-btn" id="sheet-skip">Skip, do not count it</button>`;
-  const remember = () => $('sheet-remember') ? $('sheet-remember').value : '';
+    <button class="plain-btn bad" id="sheet-delete">Delete this payment</button>`;
   const finish = async (url, data, message) => {
     const buttons = [...$('sheet-body').querySelectorAll('button')];
     buttons.forEach(b=>b.disabled=true);
@@ -558,14 +582,15 @@ function openPending(id) {
     buttons.forEach(b=>b.disabled=false);
     if(!res) return;
     if(res.status === 'invalid'){toast('Not saved. Choose another pocket.',true);return;}
+    dropPending(id);
     sheet.close();
     toast(res.status === 'no_pending' ? 'This payment was already sorted' : message);
     await refresh();
   };
   const own = 'Own transfer';
-  $('sheet-save').onclick = () => {const target = choosers['sheet-chooser'].target; finish('/assign',{id, target, remember:remember()},`Saved ${pkr(t.amount)} in ${shortName(target)}`);};
-  $('sheet-own').onclick = () => finish('/assign',{id, target:own, remember:remember()},'Not counted: your own transfer');
-  $('sheet-skip').onclick = () => finish('/skip',{id},'Skipped');
+  $('sheet-save').onclick = () => {const target = choosers['sheet-chooser'].target; finish('/assign',{id, target},`Saved ${pkr(t.amount)} in ${shortName(target)}`);};
+  $('sheet-own').onclick = () => finish('/assign',{id, target:own},'Not counted: your own transfer');
+  $('sheet-delete').onclick = () => deletePending(id);
   chooser('sheet-chooser',{amount:t.amount, target:t.suggested in pockets ? t.suggested : null, onChange:target=>{
     $('sheet-save').disabled = !target;
     $('sheet-save').textContent = target ? `Save in ${shortName(target)}` : 'Tap a pocket above';
@@ -582,7 +607,7 @@ async function sendFromSheet(url, data, message) {
   if(!res) return;
   if(res.status === 'invalid'){toast('Not saved. Check the amount and the pocket.',true);return;}
   sheet.close();
-  if(res.status === 'ok') toast(message(res)); else toast('This payment was already changed',true);
+  if(res.status === 'ok') toast(message()); else toast('This payment was already changed',true);
   await refresh();
 }
 
@@ -606,7 +631,7 @@ function openEdit(id) {
   $('edit-save').onclick = () => {
     const target = choosers['sheet-chooser'].target;
     sendFromSheet('/transactions/edit',{id, target, amount:money('edit-amount'), merchant:$('edit-note') ? $('edit-note').value : ''},
-      res=>res.asks_next_time ? `Changed. Next time I will ask you about ${t.merchant}` : 'Changed');
+      ()=>'Changed');
   };
   if($('edit-back')) $('edit-back').onclick = () => sendFromSheet('/transactions/remove',{id, back:true},()=>'Taken out. It is waiting on the Pay tab');
   $('edit-delete').onclick = async () => {
